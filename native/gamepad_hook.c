@@ -142,9 +142,12 @@ static int ds_touch_last_x = 0;     // 上次触控板 X（相对移动）
 static int ds_touch_last_y = 0;     // 上次触控板 Y
 static int ds_tpad_down = 0;        // 左键按下状态（边沿检测）
 
+static int ds_bluetooth = 0;   // 0=USB, 1=蓝牙（报告格式不同）
+
 static int ds_path_match(const WCHAR* path) {
     for (; *path; ++path) {
-        if (_wcsnicmp(path, L"vid_054c&pid_0ce6", 17) == 0) return 1;
+        if (_wcsnicmp(path, L"vid_054c&pid_0ce6", 17) == 0) return 1;  // USB
+        if (_wcsnicmp(path, L"vid_054c&pid_0df2", 17) == 0) return 1;  // 蓝牙
     }
     return 0;
 }
@@ -162,6 +165,7 @@ static void ds_close(void) {
     dsController = INVALID_HANDLE_VALUE;
     dsReadEvent = NULL;
     dsReadPending = FALSE;
+    ds_bluetooth = 0;
     ZeroMemory(&dsGamepad, sizeof(dsGamepad));
     dsLastReport = 0;
 }
@@ -192,7 +196,8 @@ static void ds_find(void) {
             PHIDP_PREPARSED_DATA preparsed = NULL;
             HIDP_CAPS caps;
             BOOL suitable = HidD_GetAttributes(candidate, &attributes)
-                && attributes.VendorID == 0x054c && attributes.ProductID == 0x0ce6
+                && attributes.VendorID == 0x054c
+                && (attributes.ProductID == 0x0ce6 || attributes.ProductID == 0x0df2)
                 && HidD_GetPreparsedData(candidate, &preparsed);
             if (suitable) {
                 suitable = HidP_GetCaps(preparsed, &caps) == HIDP_STATUS_SUCCESS
@@ -211,8 +216,10 @@ static void ds_find(void) {
             }
             dsController = candidate;
             dsReportLength = caps.InputReportByteLength;
+            ds_bluetooth = (attributes.ProductID == 0x0df2);
             HidD_SetNumInputBuffers(dsController, 2);
-            log_line("[DualSense] 已找到 USB DualSense 手柄");
+            log_line(ds_bluetooth ? "[DualSense] 已找到蓝牙 DualSense 手柄"
+                                  : "[DualSense] 已找到 USB DualSense 手柄");
             break;
         }
     }
@@ -220,48 +227,93 @@ static void ds_find(void) {
 }
 
 static void ds_decode(DWORD length) {
-    if (dsReport[0] != 1 || length < 11) return;
     XINPUT_GAMEPAD next;
     ZeroMemory(&next, sizeof(next));
-    next.sThumbLX = ((int)dsReport[1] - 128) * 256;
-    next.sThumbLY = (128 - (int)dsReport[2]) * 255;
-    next.sThumbRX = ((int)dsReport[3] - 128) * 256;
-    next.sThumbRY = (128 - (int)dsReport[4]) * 255;
-    next.bLeftTrigger = dsReport[5];
-    next.bRightTrigger = dsReport[6];
-    // 完整按键映射（DualSense → XInput），这样模拟光标的触发键/鼠标键能在 PS 手柄上识别
-    // byte 8: bit 0-3 = D-Pad(0-7方向,8=中间), bit 4 = Square, bit 5 = Cross, bit 6 = Circle, bit 7 = Triangle
-    // byte 9: bit 0 = L1, bit 1 = R1, bit 2 = L2Btn, bit 3 = R2Btn, bit 4 = Create, bit 5 = Options, bit 6 = L3, bit 7 = R3
-    BYTE b8 = dsReport[8];
-    BYTE b9 = dsReport[9];
-    WORD btns = 0;
-    if (b8 & 0x10) btns |= XINPUT_GAMEPAD_X;              // Square → X
-    if (b8 & 0x20) btns |= XINPUT_GAMEPAD_A;              // Cross → A
-    if (b8 & 0x40) btns |= XINPUT_GAMEPAD_B;              // Circle → B
-    if (b8 & 0x80) btns |= XINPUT_GAMEPAD_Y;              // Triangle → Y
-    if (b9 & 0x01) btns |= XINPUT_GAMEPAD_LEFT_SHOULDER;  // L1 → LB
-    if (b9 & 0x02) btns |= XINPUT_GAMEPAD_RIGHT_SHOULDER; // R1 → RB
-    if (b9 & 0x10) btns |= XINPUT_GAMEPAD_BACK;           // Create → Back
-    if (b9 & 0x20) btns |= XINPUT_GAMEPAD_START;          // Options → Start
-    if (b9 & 0x40) btns |= XINPUT_GAMEPAD_LEFT_THUMB;     // L3
-    if (b9 & 0x80) btns |= XINPUT_GAMEPAD_RIGHT_THUMB;    // R3
-    // D-Pad（byte 8 低 4 位：0=N 1=NE 2=E 3=SE 4=S 5=SW 6=W 7=NW 8=中间）
-    BYTE dpad = b8 & 0x0F;
-    if (dpad == 0 || dpad == 1 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_UP;
-    if (dpad == 1 || dpad == 2 || dpad == 3) btns |= XINPUT_GAMEPAD_DPAD_RIGHT;
-    if (dpad == 3 || dpad == 4 || dpad == 5) btns |= XINPUT_GAMEPAD_DPAD_DOWN;
-    if (dpad == 5 || dpad == 6 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_LEFT;
-    next.wButtons = btns;
 
-    // 触控板（完整 USB 报告 length >= 37 才有触控板数据，否则视为无触点）
-    if (length >= 37) {
-        // Touch 1 ID 字节：bit 7 = 0 表示有触点（ID 0-127），bit 7 = 1 表示无触点（ID 128-255）
-        ds_touch_present = (dsReport[33] & 0x80) == 0;
-        ds_touch_x = dsReport[34] | ((dsReport[35] & 0x0F) << 8);   // X 0-1919
-        ds_touch_y = (dsReport[35] >> 4) | (dsReport[36] << 4);      // Y 0-1079
-        ds_tpad_pressed = (dsReport[10] & 0x02) != 0;                // 触控板物理按下（byte 10 bit 1）
+    if (ds_bluetooth) {
+        // ---- 蓝牙报告 ID 0x31 ----
+        if (dsReport[0] != 0x31 || length < 11) return;
+        next.sThumbLX = ((int)dsReport[3] - 128) * 256;
+        next.sThumbLY = (128 - (int)dsReport[4]) * 255;
+        next.sThumbRX = ((int)dsReport[5] - 128) * 256;
+        next.sThumbRY = (128 - (int)dsReport[6]) * 255;
+        next.bLeftTrigger = dsReport[8];
+        next.bRightTrigger = dsReport[9];
+        // 蓝牙按键：byte 1 = buttons1, byte 2 = buttons2
+        BYTE b1 = dsReport[1];
+        BYTE b2 = dsReport[2];
+        WORD btns = 0;
+        if (b1 & 0x01) btns |= XINPUT_GAMEPAD_X;              // Square → X
+        if (b1 & 0x02) btns |= XINPUT_GAMEPAD_A;              // Cross → A
+        if (b1 & 0x04) btns |= XINPUT_GAMEPAD_B;              // Circle → B
+        if (b1 & 0x08) btns |= XINPUT_GAMEPAD_Y;              // Triangle → Y
+        if (b1 & 0x10) btns |= XINPUT_GAMEPAD_LEFT_SHOULDER;  // L1 → LB
+        if (b1 & 0x20) btns |= XINPUT_GAMEPAD_RIGHT_SHOULDER; // R1 → RB
+        if (b2 & 0x01) btns |= XINPUT_GAMEPAD_BACK;           // Create → Back
+        if (b2 & 0x02) btns |= XINPUT_GAMEPAD_START;          // Options → Start
+        if (b2 & 0x04) btns |= XINPUT_GAMEPAD_LEFT_THUMB;     // L3
+        if (b2 & 0x08) btns |= XINPUT_GAMEPAD_RIGHT_THUMB;    // R3
+        // D-Pad（byte 7 低 4 位，编码同 USB）
+        BYTE dpad = dsReport[7] & 0x0F;
+        if (dpad == 0 || dpad == 1 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_UP;
+        if (dpad == 1 || dpad == 2 || dpad == 3) btns |= XINPUT_GAMEPAD_DPAD_RIGHT;
+        if (dpad == 3 || dpad == 4 || dpad == 5) btns |= XINPUT_GAMEPAD_DPAD_DOWN;
+        if (dpad == 5 || dpad == 6 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_LEFT;
+        next.wButtons = btns;
+
+        // 触控板（蓝牙报告 >= 36 字节才有 Touch1 数据）
+        if (length >= 36) {
+            ds_touch_x = dsReport[33] | ((dsReport[34] & 0x0F) << 8);  // X 0-1919
+            ds_touch_y = (dsReport[34] >> 4) | (dsReport[35] << 4);     // Y 0-1079
+            // 蓝牙无接触时 Touch1 坐标为 0；有接触则坐标有效
+            ds_touch_present = (ds_touch_x != 0 || ds_touch_y != 0);
+            ds_tpad_pressed = (dsReport[2] & 0x20) != 0;                // byte 2 bit5 = 触摸板按压
+        } else {
+            ds_touch_present = 0;
+        }
     } else {
-        ds_touch_present = 0;
+        // ---- USB 报告 ID 0x01 ----
+        if (dsReport[0] != 1 || length < 11) return;
+        next.sThumbLX = ((int)dsReport[1] - 128) * 256;
+        next.sThumbLY = (128 - (int)dsReport[2]) * 255;
+        next.sThumbRX = ((int)dsReport[3] - 128) * 256;
+        next.sThumbRY = (128 - (int)dsReport[4]) * 255;
+        next.bLeftTrigger = dsReport[5];
+        next.bRightTrigger = dsReport[6];
+        // 完整按键映射（DualSense → XInput），这样模拟光标的触发键/鼠标键能在 PS 手柄上识别
+        // byte 8: bit 0-3 = D-Pad(0-7方向,8=中间), bit 4 = Square, bit 5 = Cross, bit 6 = Circle, bit 7 = Triangle
+        // byte 9: bit 0 = L1, bit 1 = R1, bit 2 = L2Btn, bit 3 = R2Btn, bit 4 = Create, bit 5 = Options, bit 6 = L3, bit 7 = R3
+        BYTE b8 = dsReport[8];
+        BYTE b9 = dsReport[9];
+        WORD btns = 0;
+        if (b8 & 0x10) btns |= XINPUT_GAMEPAD_X;              // Square → X
+        if (b8 & 0x20) btns |= XINPUT_GAMEPAD_A;              // Cross → A
+        if (b8 & 0x40) btns |= XINPUT_GAMEPAD_B;              // Circle → B
+        if (b8 & 0x80) btns |= XINPUT_GAMEPAD_Y;              // Triangle → Y
+        if (b9 & 0x01) btns |= XINPUT_GAMEPAD_LEFT_SHOULDER;  // L1 → LB
+        if (b9 & 0x02) btns |= XINPUT_GAMEPAD_RIGHT_SHOULDER; // R1 → RB
+        if (b9 & 0x10) btns |= XINPUT_GAMEPAD_BACK;           // Create → Back
+        if (b9 & 0x20) btns |= XINPUT_GAMEPAD_START;          // Options → Start
+        if (b9 & 0x40) btns |= XINPUT_GAMEPAD_LEFT_THUMB;     // L3
+        if (b9 & 0x80) btns |= XINPUT_GAMEPAD_RIGHT_THUMB;    // R3
+        // D-Pad（byte 8 低 4 位：0=N 1=NE 2=E 3=SE 4=S 5=SW 6=W 7=NW 8=中间）
+        BYTE dpad = b8 & 0x0F;
+        if (dpad == 0 || dpad == 1 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_UP;
+        if (dpad == 1 || dpad == 2 || dpad == 3) btns |= XINPUT_GAMEPAD_DPAD_RIGHT;
+        if (dpad == 3 || dpad == 4 || dpad == 5) btns |= XINPUT_GAMEPAD_DPAD_DOWN;
+        if (dpad == 5 || dpad == 6 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_LEFT;
+        next.wButtons = btns;
+
+        // 触控板（完整 USB 报告 length >= 37 才有触控板数据，否则视为无触点）
+        if (length >= 37) {
+            // Touch 1 ID 字节：bit 7 = 0 表示有触点（ID 0-127），bit 7 = 1 表示无触点（ID 128-255）
+            ds_touch_present = (dsReport[33] & 0x80) == 0;
+            ds_touch_x = dsReport[34] | ((dsReport[35] & 0x0F) << 8);   // X 0-1919
+            ds_touch_y = (dsReport[35] >> 4) | (dsReport[36] << 4);      // Y 0-1079
+            ds_tpad_pressed = (dsReport[10] & 0x02) != 0;                // 触控板物理按下（byte 10 bit 1）
+        } else {
+            ds_touch_present = 0;
+        }
     }
 
     dsGamepad = next;

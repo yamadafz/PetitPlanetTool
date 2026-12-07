@@ -25,7 +25,10 @@ namespace PetitPlanetTool
 
             foreach (string path in new string(interfaces).Split('\0', StringSplitOptions.RemoveEmptyEntries))
             {
-                if (path.IndexOf("vid_054c&pid_0ce6", StringComparison.OrdinalIgnoreCase) >= 0 && IsGamepad(path))
+                // DualSense：USB PID 0CE6，蓝牙 PID 0DF2，都识别
+                if ((path.IndexOf("vid_054c&pid_0ce6", StringComparison.OrdinalIgnoreCase) >= 0
+                     || path.IndexOf("vid_054c&pid_0df2", StringComparison.OrdinalIgnoreCase) >= 0)
+                    && IsGamepad(path))
                     return true;
             }
 
