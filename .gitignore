@@ -1,0 +1,31 @@
+# 编译产物
+bin/
+obj/
+publish/
+dist/
+*.exe
+*.pdb
+
+# DLL：默认排除编译产物，但保留作为嵌入资源的 gamepad_hook.dll
+*.dll
+!gamepad_hook.dll
+gamepad_hook_v*.dll
+gm_*.dll
+
+# 调试/逆向中间产物
+*.log
+*.txt
+*.json
+*.png
+*.jpg
+*.jpeg
+*.bmp
+
+# IDE
+.vs/
+.vscode/
+*.user
+
+# 系统
+Thumbs.db
+.DS_Store

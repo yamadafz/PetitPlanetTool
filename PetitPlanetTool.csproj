@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PlatformTarget>x64</PlatformTarget>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>星布谷地工具箱_v2.5.12</AssemblyName>
+    <RootNamespace>PetitPlanetTool</RootNamespace>
+    <Product>星布谷地工具箱</Product>
+    <AssemblyTitle>星布谷地工具箱</AssemblyTitle>
+    <Description>星布谷地 FPS 解锁 + 手柄模式工具</Description>
+    <Version>2.5.12</Version>
+    <Company>B站Yamada</Company>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="gamepad_hook.dll" LogicalName="PetitPlanetTool.gamepad_hook.dll" />
+  </ItemGroup>
+
+</Project>
