@@ -687,6 +687,18 @@ static int get_click_button(void) {
     return v ? v : BTN_R3;
 }
 
+// PS5 手柄上是否屏蔽触发键模拟光标（注册表 DsNoCursor: 1=屏蔽，改用触摸板），500ms 缓存
+static int ds_cursor_disabled(void) {
+    static DWORD last = 0;
+    static int val = 0;
+    DWORD now = GetTickCount();
+    if (now - last > 500) {
+        last = now;
+        val = read_reg("DsNoCursor") != 0;
+    }
+    return val;
+}
+
 static void mouse_move(int rx, int ry) {
     INPUT input;
     memset(&input, 0, sizeof(input));
@@ -782,7 +794,9 @@ static void handle_mouse_emulation(void) {
     // DualSense（PS 手柄）：摇杆移光标 + 鼠标键 + 滚轮
     if (dsController != INVALID_HANDLE_VALUE) {
         XINPUT_GAMEPAD* g = &dsGamepad;
-        if (held) {
+        // PS5 手柄可屏蔽「触发键 + 摇杆」模拟光标，交给触摸板处理
+        int ds_cursor_off = ds_cursor_disabled();
+        if (held && !ds_cursor_off) {
             short rx, ry;
             if (g_cursor_stick == 1) { rx = g->sThumbLX; ry = g->sThumbLY; }
             else { rx = g->sThumbRX; ry = g->sThumbRY; }

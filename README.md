@@ -91,22 +91,52 @@
 
 ## 编译
 
-**C# 主程序**（单文件发布）：
+一键出两个版本（先编译注入 DLL 并部署，再打包 exe）：
+
+```
+build_exe.bat
+```
+
+双击运行时是菜单，可选「两个都出」「仅自包含」「仅框架依赖」；命令行可直接指定：
+
+```
+build_exe.bat --all    :: 两个版本都出
+build_exe.bat --self   :: 只出自包含版
+build_exe.bat --fw     :: 只出框架依赖版
+```
+
+产物：
+
+| 文件 | 体积 | 运行要求 |
+| --- | --- | --- |
+| `publish\self-contained\PetitPlanetTool_without-net.exe` | 约 49 MB | 免安装 .NET，直接双击 |
+| `publish\framework\PetitPlanetTool_with-net.exe` | 约 500 KB | 需装 .NET 10 Desktop Runtime |
+
+**手动编译**
+
+C# 主程序（自包含单文件）：
 
 ```
 dotnet publish -c Release -r win-x64 --self-contained true \
   -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
-  -o publish
+  -p:AssemblyName=PetitPlanetTool_without-net -o publish\self-contained
 ```
 
-**注入 DLL**（需 VS BuildTools，见 `build_v6.bat`）：
+C# 主程序（框架依赖单文件，注意不能加 `EnableCompressionInSingleFile`，否则报 NETSDK1176）：
 
 ```
-cl /nologo /utf-8 /LD /O2 /MT gamepad_hook.c /Fe:gamepad_hook_v6.dll \
-  /link user32.lib advapi32.lib hid.lib cfgmgr32.lib
+dotnet publish -c Release -r win-x64 --self-contained false \
+  -p:PublishSingleFile=true -p:AssemblyName=PetitPlanetTool_with-net \
+  -o publish\framework
 ```
 
-编译出的 DLL 需作为嵌入资源放进主程序（`PetitPlanetTool.csproj` 里 `EmbeddedResource`）。
+**注入 DLL**（需 VS BuildTools，脚本会自动查找 vcvars64.bat，不绑定 VS 版本）：
+
+```
+native\build.bat --deploy
+```
+
+不带参数时只编译到 `native\gamepad_hook_v6.dll`；加 `--deploy` 会先备份旧的根目录 `gamepad_hook.dll` 到 `backups\`，再覆盖它。根目录那份会被主程序作为嵌入资源打包（`PetitPlanetTool.csproj` 里 `EmbeddedResource`），所以要发布 exe 必须先 `--deploy`。
 
 ---
 

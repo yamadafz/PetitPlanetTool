@@ -5,6 +5,12 @@ publish/
 dist/
 *.exe
 *.pdb
+*.obj
+*.lib
+*.exp
+
+# 本地备份（native dll、回退掉的源码等）
+backups/
 
 # DLL：默认排除编译产物，但保留作为嵌入资源的 gamepad_hook.dll
 *.dll
@@ -29,3 +35,7 @@ gm_*.dll
 # 系统
 Thumbs.db
 .DS_Store
+/docs
+/tools
+/scripts
+/backups

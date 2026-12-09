@@ -8,7 +8,7 @@
     <Nullable>enable</Nullable>
     <PlatformTarget>x64</PlatformTarget>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <AssemblyName>星布谷地工具箱_v2.5.13</AssemblyName>
+    <AssemblyName>PetitPlanetTool</AssemblyName>
     <RootNamespace>PetitPlanetTool</RootNamespace>
     <Product>星布谷地工具箱</Product>
     <AssemblyTitle>星布谷地工具箱</AssemblyTitle>
