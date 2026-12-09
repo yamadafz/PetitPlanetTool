@@ -62,6 +62,7 @@ namespace PetitPlanetTool
         private bool _cursorBlockView;        // 呼出光标时切键鼠屏蔽视角（默认关，因切键鼠会导致部分界面呼不出鼠标）
         private int _touchSensitivity = 100;  // PS 手柄触控板灵敏度（30~300）
         private int _touchDeadzone = 0;       // PS 手柄触控板防抖像素（0~12）
+        private bool _dsEnhanced = false;     // 蓝牙增强模式（切 0x31 报告，触控板需要；个别情况下游戏读不到手柄）
         private bool _restoringConfig;        // 启动恢复开关状态时，抑制 CheckedChanged 副作用
         private bool _fpsEnabled;             // 帧率解锁开关持久化状态
         private bool _gamepadEnabled;         // 手柄模式开关持久化状态
@@ -73,6 +74,7 @@ namespace PetitPlanetTool
         private bool _gameSeen;               // 游戏是否出现过（自动退出用）
         private bool _autoExit;               // 游戏退出后自动退出工具箱
         private bool _autoStart;              // 启动工具箱时自动启动游戏
+        private bool _inputDebug;             // 打印输入诊断日志（默认关）
         private bool _bgFpsEnabled;           // 后台降帧开关
         private int _bgFps = 30;              // 后台降帧目标帧率
         private FlowLayoutPanel _scroll;      // 主内容流式容器
@@ -80,8 +82,10 @@ namespace PetitPlanetTool
         private NoWheelTrackBar _bgSlider;       // 后台降帧滑块
         private NoWheelTrackBar _sensSlider;     // 触控板灵敏度滑块
         private NoWheelTrackBar _deadSlider;     // 触控板防抖滑块
+        private CheckBox _dsEnhancedBox;      // 蓝牙增强模式复选框
         private CheckBox _autoStartBox;       // 自动启动游戏复选框
         private CheckBox _autoExitBox;        // 自动退出复选框
+        private CheckBox _inputDebugBox;      // 输入诊断日志复选框
         private Form _logForm;                // 独立日志窗口（默认不打开）
         private RichTextBox _logBox;          // 实时日志显示
         private System.Windows.Forms.Timer _logTimer;
@@ -150,20 +154,26 @@ namespace PetitPlanetTool
             }
         }
 
-        private static bool GamepadConnected()
+        /// 当前接着的手柄清单，给界面显示用
+        private static string DescribeGamepads()
         {
-            // DualSense (PS5) USB 手柄走 HID，不走 XInput，单独检测
-            if (DualSensePresence.IsConnected()) return true;
-            if (_xinputGetState == null) return false;
-            for (uint slot = 0; slot < 4; slot++)
+            var parts = new List<string>();
+            switch (DualSensePresence.Current)
             {
-                if (_xinputGetState(slot, out _) == 0)
-                    return true;
+                case DualSensePresence.Link.Usb: parts.Add("DualSense（USB）"); break;
+                case DualSensePresence.Link.Bluetooth: parts.Add("DualSense（蓝牙）"); break;
             }
-            return false;
+            if (_xinputGetState != null)
+            {
+                for (uint slot = 0; slot < 4; slot++)
+                {
+                    if (_xinputGetState(slot, out _) == 0)
+                        parts.Add($"Xbox 手柄（槽位 {slot + 1}）");
+                }
+            }
+            return parts.Count == 0 ? "手柄：未检测到" : "手柄：" + string.Join(" + ", parts);
         }
 
-        // 捕获手柄按下的按键（返回按键值，没有按下返回 0）
         // 捕获手柄按下的按键（含扳机）或键盘键，返回按键值，没有按下返回 0
         private static int CaptureGamepadButton()
         {
@@ -199,6 +209,7 @@ namespace PetitPlanetTool
             _gamepad = new GamepadService();
             LoadConfig();
             InitXInput();
+            DualSensePresence.StartMonitor();
 
             // 关闭软件时通知 DLL 恢复 hook 并卸载
             FormClosing += (s, e) =>
@@ -494,6 +505,19 @@ namespace PetitPlanetTool
             _deadSlider.ValueChanged += (s, e) => { _touchDeadzone = _deadSlider.Value; deadValue.Text = _deadSlider.Value + "px"; SaveTouchDeadzone(); };
             padCard.Controls.Add(_deadSlider);
 
+            // 蓝牙增强模式：只有切到 0x31 报告触控板才有数据；万一游戏因此读不到手柄，可关掉退回普通模式
+            _dsEnhancedBox = new CheckBox
+            {
+                Text = "蓝牙增强模式（触控板需要）",
+                ForeColor = TextMain,
+                BackColor = Card,
+                Checked = _dsEnhanced,
+                AutoSize = true,
+                Margin = new Padding(0, 4, 0, 0)
+            };
+            _dsEnhancedBox.CheckedChanged += (s, e) => { _dsEnhanced = _dsEnhancedBox.Checked; SaveDsEnhanced(); };
+            padCard.Controls.Add(_dsEnhancedBox);
+
             _scroll.Controls.Add(padCard);
 
             // ---- 触屏模式卡片 ----
@@ -616,6 +640,19 @@ namespace PetitPlanetTool
             _autoExitBox.CheckedChanged += (s, e) => { _autoExit = _autoExitBox.Checked; SaveAutoExit(); };
             bottomRow.Controls.Add(_autoExitBox);
 
+            // 输入诊断日志（手柄/键盘活动状态变化时打日志，默认关）
+            _inputDebugBox = new CheckBox
+            {
+                Text = "输入诊断日志",
+                ForeColor = TextMain,
+                BackColor = Bg,
+                Checked = _inputDebug,
+                AutoSize = true,
+                Margin = new Padding(40, 3, 0, 3)
+            };
+            _inputDebugBox.CheckedChanged += (s, e) => { _inputDebug = _inputDebugBox.Checked; SaveInputDebug(); };
+            bottomRow.Controls.Add(_inputDebugBox);
+
         }
 
         // 按内容实际高度调整窗口高度，保证所有卡片一页放下（不超过屏幕工作区高度）
@@ -671,10 +708,13 @@ namespace PetitPlanetTool
                 }
             }
 
-            // 手柄检测（与游戏是否运行无关，遍历 4 槽位）
-            bool gp = GamepadConnected();
-            _gamepadDetect.Text = gp ? "手柄：已检测到" : "手柄：未检测到";
-            _gamepadDetect.ForeColor = gp ? Green : TextSub;
+            // 手柄检测（与游戏是否运行无关）：显示当前连着的手柄型号与连接方式
+            string gpText = DescribeGamepads();
+            if (_gamepadDetect.Text != gpText)
+            {
+                _gamepadDetect.Text = gpText;
+                _gamepadDetect.ForeColor = gpText.Contains("未检测到") ? TextSub : Green;
+            }
 
             _scanRan = false;
             var proc = GetGame();
@@ -1527,6 +1567,9 @@ namespace PetitPlanetTool
                 if (key?.GetValue("CursorBlockView") is int bv) _cursorBlockView = bv != 0;
                 if (key?.GetValue("TouchSensitivity") is int sens) _touchSensitivity = sens;
                 if (key?.GetValue("TouchDeadzone") is int dz) _touchDeadzone = dz;
+                // 每次启动都回到普通模式：增强模式会挡住游戏读手柄，不该被上次会话的勾选带进来
+                _dsEnhanced = false;
+                SaveDsEnhanced();
                 if (key?.GetValue("FpsEnabled") is int fe) _fpsEnabled = fe != 0;
                 if (key?.GetValue("TargetFps") is int tf && tf >= 30 && tf <= 360) _targetFps = tf;
                 if (key?.GetValue("GamepadMode") is int gm) _gamepadEnabled = gm != 0;
@@ -1535,6 +1578,7 @@ namespace PetitPlanetTool
                 if (key?.GetValue("BackgroundFps") is int bf && bf >= 10 && bf <= 240) _bgFps = bf;
                 if (key?.GetValue("AutoExitWithGame") is int ae) _autoExit = ae != 0;
                 if (key?.GetValue("AutoStartGame") is int ast) _autoStart = ast != 0;
+                if (key?.GetValue("InputDebug") is int idbg) _inputDebug = idbg != 0;
             }
             catch { }
             // 启动时清除 Shutdown 标志（避免上次关闭残留导致 DLL 一注入就卸载）
@@ -1618,6 +1662,26 @@ namespace PetitPlanetTool
             catch { }
         }
 
+        private void SaveInputDebug()
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                key?.SetValue("InputDebug", _inputDebug ? 1 : 0);
+            }
+            catch { }
+        }
+
+        private void SaveDsEnhanced()
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                key?.SetValue("DsEnhanced", _dsEnhanced ? 1 : 0);
+            }
+            catch { }
+        }
+
         // 恢复当前画面所有设置为默认值
         private void RestoreDefaults()
         {
@@ -1650,6 +1714,8 @@ namespace PetitPlanetTool
                 _autoStartBox.Checked = false;
                 _autoExit = false;
                 _autoExitBox.Checked = false;
+                _inputDebug = false;
+                _inputDebugBox.Checked = false;
 
                 _cursorButton = 0x20000;
                 _clickButton = 0x0080;
@@ -1667,6 +1733,8 @@ namespace PetitPlanetTool
             SaveTouchDeadzone();
             SaveAutoStart();
             SaveAutoExit();
+            SaveInputDebug();
+            SaveDsEnhanced();
             SaveCursorButton();
             SaveClickButton();
             SaveWheelMode();

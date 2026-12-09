@@ -94,7 +94,17 @@ static volatile int g_resync_pending = 0;  // 焦点恢复后需要重新上报�
 static void* g_m_bb_get = NULL;       // InputSettings.get_backgroundBehavior
 static void* g_m_bb_set = NULL;       // InputSettings.set_backgroundBehavior
 static void* g_m_settings_get = NULL; // InputSystem.get_settings
-static volatile int g_bb_tries = 0;   // 补丁尝试次数（0 表示还没首次尝试）
+static volatile int g_bb_applied = 0; // 失焦补丁当前是否生效
+static volatile int g_bb_owned = 0;   // 值是不是我们改的（游戏自己就是 2 时不回滚）
+static DWORD g_bb_next_try = 0;       // 下次尝试时间（时间节流，避免每 16ms 做重活）
+static int g_bb_attempts = 0;         // 已尝试次数
+static DWORD g_bb_note_tick = 0;      // 失败提示的节流时间
+static volatile int g_ds_present = 0; // DualSense 在线判定（粘性：失焦期间保持上次结论）
+static DWORD g_ds_present_tick = 0;   // 路径枚举缓存时间戳
+static volatile int g_ds_live = 0;    // 本次打开句柄后是否真的读到过报告
+static DWORD g_ds_probe_tick = 0;     // 本次打开句柄的时间（探活计时起点）
+static DWORD g_ds_cooldown_tick = 0;  // 探活失败后的冷却起点
+static int g_ds_ghost_noted = 0;      // 「接口在但没数据」只提示一次
 
 // 手柄模拟鼠标状态
 static int g_click_down = 0;   // 鼠标按下键边沿检测
@@ -152,15 +162,124 @@ static int ds_touch_active = 0;     // 上一帧触点状态（用于重置）
 static int ds_touch_last_x = 0;     // 上次触控板 X（相对移动）
 static int ds_touch_last_y = 0;     // 上次触控板 Y
 static int ds_tpad_down = 0;        // 左键按下状态（边沿检测）
+static int g_touch_diag_done = 0;   // 每个连接只 dump 一次"首次真摸到"的触摸字节
+static int g_frame_diag_done = 0;   // 每个连接只 dump 一次首帧完整字节（看报告结构）
+static int g_bt_notouch_noted = 0;  // 蓝牙下没触控字段只提示一次
+static int g_input_debug = 0;       // 「输入诊断日志」开关（InputDebug），每帧从注册表刷一次
 
 static int ds_bluetooth = 0;   // 0=USB, 1=蓝牙（报告格式不同）
+// 蓝牙下设备默认只发 0x01 简化报告（没有触控板），要发一个效果包才会切到 0x31 增强报告
+static int ds_can_write = 0;   // 句柄带 GENERIC_WRITE（切增强模式要写输出报告）
+static int ds_enhanced = 0;    // 已收到过 0x31，不用再切
+static int ds_boost_tries = 0;
+static DWORD ds_boost_tick = 0;
+static int ds_off_noted = 0;     // 「增强模式」关着只提示一次
+static int ds_switch_prev = -1;  // 上一帧的开关状态，切换开关时重置重试计数
 
-static int ds_path_match(const WCHAR* path) {
+// USB 接口路径形如 \?\HID#VID_054C&PID_0CE6&MI_03#...
+// 蓝牙走 BTHENUM，路径形如 \?\HID#{00001124-...-00805F9B34FB}_VID&0002054C_PID&0CE6#...
+// 两种 VID/PID 的写法完全不同（&pid_ vs _pid&，且蓝牙 VID 带 0002 前缀），必须分别匹配
+static int ds_path_match(const WCHAR* path, int* is_bluetooth) {
     for (; *path; ++path) {
-        if (_wcsnicmp(path, L"vid_054c&pid_0ce6", 17) == 0) return 1;  // USB
-        if (_wcsnicmp(path, L"vid_054c&pid_0df2", 17) == 0) return 1;  // 蓝牙
+        if (_wcsnicmp(path, L"vid_054c&pid_0ce6", 17) == 0 ||
+            _wcsnicmp(path, L"vid_054c&pid_0df2", 17) == 0) {
+            *is_bluetooth = 0;
+            return 1;
+        }
+        if (_wcsnicmp(path, L"vid&0002054c_pid&0ce6", 21) == 0 ||
+            _wcsnicmp(path, L"vid&0002054c_pid&0df2", 21) == 0) {
+            *is_bluetooth = 1;
+            return 1;
+        }
     }
     return 0;
+}
+
+static unsigned long ds_crc32(unsigned long crc, const BYTE* data, int len) {
+    crc = ~crc;
+    for (int i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; ++k)
+            crc = (crc >> 1) ^ (0xEDB88320ul & (unsigned long)(-(long)(crc & 1)));
+    }
+    return ~crc;
+}
+
+// 蓝牙下设备默认只发 0x01 简化报告（没有触控板和陀螺仪），
+// 必须发一个效果包才会切到 0x31 增强报告。enableBits 全 0 = 不改灯效、不震动。
+static int ds_send_boost_packet(void) {
+    if (!ds_can_write || dsController == INVALID_HANDLE_VALUE) return 0;
+    BYTE packet[78];
+    ZeroMemory(packet, sizeof(packet));
+    packet[0] = 0x31;   // 蓝牙效果报告 ID
+    packet[1] = 0x00;
+    packet[2] = 0x10;   // 这个位置是 0x10 才会被当成有效效果包
+    BYTE header = 0xa2;
+    unsigned long crc = ds_crc32(0, &header, 1);
+    crc = ds_crc32(crc, packet, 74);
+    packet[74] = (BYTE)(crc & 0xff);
+    packet[75] = (BYTE)((crc >> 8) & 0xff);
+    packet[76] = (BYTE)((crc >> 16) & 0xff);
+    packet[77] = (BYTE)((crc >> 24) & 0xff);
+
+    OVERLAPPED ov;
+    ZeroMemory(&ov, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return 0;
+    DWORD written = 0;
+    BOOL ok = WriteFile(dsController, packet, sizeof(packet), &written, &ov);
+    DWORD err = ok ? 0 : GetLastError();
+    if (!ok && err == ERROR_IO_PENDING) {
+        WaitForSingleObject(ov.hEvent, 1000);
+        ok = GetOverlappedResult(dsController, &ov, &written, FALSE);
+        err = ok ? 0 : GetLastError();
+    }
+    CloseHandle(ov.hEvent);
+    log_line("[DualSense] 蓝牙切增强报告: %s（写入 %lu 字节, err=%lu）",
+             ok ? "已发送" : "失败", (unsigned long)written, (unsigned long)err);
+    return ok ? 1 : 0;
+}
+
+static int read_reg(const char* name);
+static void ds_close(void);
+
+static void ds_maybe_boost(void) {
+    if (!ds_bluetooth) return;
+    // 「蓝牙增强模式」开关（注册表 DsEnhanced）：关掉就不切 0x31，走普通报告，
+    // 触控板用不了但游戏一定能读到手柄。这个判断必须放在 ds_enhanced 之前，
+    // 否则手柄已经处在增强报告时永远走不到这里，日志也打不出来。
+    int on = read_reg("DsEnhanced") != 0;
+    if (on != ds_switch_prev) {
+        ds_switch_prev = on;
+        ds_off_noted = 0;
+        ds_boost_tries = 0;
+    }
+    if (!on) {
+        // 0x31 收过一次就会一直发到断连，没有退回去的命令，所以只能提示，不能硬切
+        if (!ds_off_noted) {
+            ds_off_noted = 1;
+            log_line(ds_enhanced
+                ? "[DualSense] 增强模式已关闭，但手柄仍停在 0x31 增强报告（需断开重连手柄才回到普通报告）"
+                : "[DualSense] 增强模式已关闭，蓝牙走普通报告（触控板不可用）");
+        }
+        return;
+    }
+    if (ds_enhanced) return;
+    if (ds_boost_tries >= 3) return;
+    DWORD now = GetTickCount();
+    if (ds_boost_tick && now - ds_boost_tick < 2000) return;
+    ds_boost_tick = now;
+    if (!ds_can_write) {
+        // 开关关着时句柄没申请写权限，关掉让下一帧带写权限重开
+        // 这只是重开本地句柄，手柄不用断开重连
+        ds_boost_tries++;
+        if (ds_boost_tries == 1)
+            log_line("[DualSense] 重新打开蓝牙句柄以取得写权限，准备切增强报告");
+        ds_close();
+        return;
+    }
+    ds_boost_tries++;
+    ds_send_boost_packet();
 }
 
 static void ds_close(void) {
@@ -177,8 +296,15 @@ static void ds_close(void) {
     dsReadEvent = NULL;
     dsReadPending = FALSE;
     ds_bluetooth = 0;
+    ds_can_write = 0;
+    ds_enhanced = 0;
+    ds_boost_tries = 0;
+    ds_boost_tick = 0;
     ZeroMemory(&dsGamepad, sizeof(dsGamepad));
     dsLastReport = 0;
+    g_ds_live = 0;
+    g_ds_probe_tick = 0;
+    g_touch_diag_done = 0;   // 换了连接（USB <-> 蓝牙）要重新 dump 一次触摸字节
     dsLastScan = 0;   // 允许立刻重新扫描，焦点回来时不用等节流
 }
 
@@ -198,10 +324,21 @@ static void ds_find(void) {
     if (CM_Get_Device_Interface_ListW(&hidGuid, NULL, paths, length,
             CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS) {
         for (WCHAR* path = paths; *path; path += wcslen(path) + 1) {
-            if (!ds_path_match(path)) continue;
-            HANDLE candidate = CreateFileW(path, GENERIC_READ,
+            int btPath = 0;
+            if (!ds_path_match(path, &btPath)) continue;
+            // 蓝牙要写输出报告才能切增强模式，所以先带 GENERIC_WRITE 开；开不了退回只读
+            // 「增强模式」关掉时干脆不申请写权限，句柄尽量干净
+            DWORD access = GENERIC_READ | ((btPath && read_reg("DsEnhanced")) ? GENERIC_WRITE : 0);
+            HANDLE candidate = CreateFileW(path, access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                 FILE_FLAG_OVERLAPPED, NULL);
+            int writable = (candidate != INVALID_HANDLE_VALUE);
+            if (candidate == INVALID_HANDLE_VALUE && btPath) {
+                candidate = CreateFileW(path, GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED, NULL);
+                writable = 0;
+            }
             if (candidate == INVALID_HANDLE_VALUE) continue;
             HIDD_ATTRIBUTES attributes;
             attributes.Size = sizeof(attributes);
@@ -227,109 +364,198 @@ static void ds_find(void) {
                 continue;
             }
             dsController = candidate;
+            ds_can_write = writable && btPath;
             dsReportLength = caps.InputReportByteLength;
-            ds_bluetooth = (attributes.ProductID == 0x0df2);
+            ds_bluetooth = btPath || attributes.ProductID == 0x0df2;
             HidD_SetNumInputBuffers(dsController, 2);
-            log_line(ds_bluetooth ? "[DualSense] 已找到蓝牙 DualSense 手柄"
-                                  : "[DualSense] 已找到 USB DualSense 手柄");
+            // 打开成功不代表在线（已配对的蓝牙手柄接口也是 Present），
+            // 只有真读到报告才算数，所以这里不打日志，等 ds_present 确认
+            g_ds_live = 0;
+            g_ds_probe_tick = GetTickCount();
             break;
         }
     }
     HeapFree(GetProcessHeap(), 0, paths);
 }
 
+// 设备路径存在不代表能用：已配对但没连的蓝牙手柄，Windows 也保留 HID 接口，
+// 打开句柄能成功但永远读不到报告，所以这里分开判断（本函数只查路径）。
+static int ds_path_exists(void) {
+    int found = 0;
+    GUID hidGuid;
+    ULONG length;
+    HidD_GetHidGuid(&hidGuid);
+    if (CM_Get_Device_Interface_List_SizeW(&length, &hidGuid, NULL,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || length < 2)
+        return 0;
+    WCHAR* paths = (WCHAR*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, length * sizeof(WCHAR));
+    if (!paths) return 0;
+    if (CM_Get_Device_Interface_ListW(&hidGuid, NULL, paths, length,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS) {
+        for (WCHAR* path = paths; *path; path += wcslen(path) + 1) {
+            int btPath = 0;
+            if (ds_path_match(path, &btPath)) { found = 1; break; }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, paths);
+    return found;
+}
+
+static int ds_present(void) {
+    if (!g_focused) return g_ds_present;   // 失焦期间不碰 HID，沿用上次结论
+
+    DWORD now = GetTickCount();
+    if (!g_ds_present_tick || now - g_ds_present_tick >= 1000) {
+        g_ds_present_tick = now;
+        if (!ds_path_exists()) { g_ds_present = 0; return 0; }
+    }
+
+    if (dsController == INVALID_HANDLE_VALUE) {
+        if (g_ds_cooldown_tick && now - g_ds_cooldown_tick < 30000) return g_ds_present;
+        ds_find();
+        if (dsController != INVALID_HANDLE_VALUE) {
+            g_ds_live = 0;
+            g_ds_probe_tick = GetTickCount();
+        }
+        if (dsController == INVALID_HANDLE_VALUE) return g_ds_present;
+    }
+
+    if (!g_ds_live) ds_read();
+    if (g_ds_live) {
+        if (!g_ds_present)
+            log_line(ds_bluetooth ? "[DualSense] 已连接蓝牙 DualSense 手柄 (inLen %u)"
+                                  : "[DualSense] 已连接 USB DualSense 手柄 (inLen %u)",
+                     dsReportLength);
+        g_ds_ghost_noted = 0;
+        g_ds_present = 1;
+        ds_maybe_boost();
+        return 1;
+    }
+
+    // 打开 3 秒还没收到任何报告：设备不在线，关掉并冷却，别每帧重开
+    if (g_ds_probe_tick && GetTickCount() - g_ds_probe_tick > 3000) {
+        if (!g_ds_ghost_noted) {
+            log_line("[DualSense] 设备接口在但收不到数据（未连接/休眠），判定未连接");
+            g_ds_ghost_noted = 1;
+        }
+        ds_close();
+        g_ds_cooldown_tick = GetTickCount();
+        g_ds_present = 0;
+    }
+    return g_ds_present;
+}
+
+static int append_hex(char* buf, int cap, int used, const BYTE* data, DWORD len) {
+    for (DWORD i = 0; i < len && used < cap - 4; i++) {
+        int w = _snprintf_s(buf + used, cap - used, _TRUNCATE, "%02X ", data[i]);
+        if (w < 0) break;
+        used += w;
+    }
+    return used;
+}
+
 static void ds_decode(DWORD length) {
     XINPUT_GAMEPAD next;
     ZeroMemory(&next, sizeof(next));
 
-    if (ds_bluetooth) {
-        // ---- 蓝牙报告 ID 0x31 ----
-        if (dsReport[0] != 0x31 || length < 11) return;
-        next.sThumbLX = ((int)dsReport[3] - 128) * 256;
-        next.sThumbLY = (128 - (int)dsReport[4]) * 255;
-        next.sThumbRX = ((int)dsReport[5] - 128) * 256;
-        next.sThumbRY = (128 - (int)dsReport[6]) * 255;
-        next.bLeftTrigger = dsReport[8];
-        next.bRightTrigger = dsReport[9];
-        // 蓝牙按键：byte 1 = buttons1, byte 2 = buttons2
-        BYTE b1 = dsReport[1];
-        BYTE b2 = dsReport[2];
-        WORD btns = 0;
-        if (b1 & 0x01) btns |= XINPUT_GAMEPAD_X;              // Square → X
-        if (b1 & 0x02) btns |= XINPUT_GAMEPAD_A;              // Cross → A
-        if (b1 & 0x04) btns |= XINPUT_GAMEPAD_B;              // Circle → B
-        if (b1 & 0x08) btns |= XINPUT_GAMEPAD_Y;              // Triangle → Y
-        if (b1 & 0x10) btns |= XINPUT_GAMEPAD_LEFT_SHOULDER;  // L1 → LB
-        if (b1 & 0x20) btns |= XINPUT_GAMEPAD_RIGHT_SHOULDER; // R1 → RB
-        if (b2 & 0x01) btns |= XINPUT_GAMEPAD_BACK;           // Create → Back
-        if (b2 & 0x02) btns |= XINPUT_GAMEPAD_START;          // Options → Start
-        if (b2 & 0x04) btns |= XINPUT_GAMEPAD_LEFT_THUMB;     // L3
-        if (b2 & 0x08) btns |= XINPUT_GAMEPAD_RIGHT_THUMB;    // R3
-        // D-Pad（byte 7 低 4 位，编码同 USB）
-        BYTE dpad = dsReport[7] & 0x0F;
-        if (dpad == 0 || dpad == 1 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_UP;
-        if (dpad == 1 || dpad == 2 || dpad == 3) btns |= XINPUT_GAMEPAD_DPAD_RIGHT;
-        if (dpad == 3 || dpad == 4 || dpad == 5) btns |= XINPUT_GAMEPAD_DPAD_DOWN;
-        if (dpad == 5 || dpad == 6 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_LEFT;
-        next.wButtons = btns;
+    // DualSense 报告 ID：0x01 = 普通报告（USB 64 字节；蓝牙未增强时 78 字节，布局同 USB），
+    // 0x31 = 蓝牙增强报告，前面多一个字节（报告 ID 后面还有一个 0x00），载荷整体后移 1。
+    BYTE id = dsReport[0];
+    if (id != 0x01 && id != 0x31) return;
+    int base = (id == 0x31) ? 2 : 1;
+    if (id == 0x31) ds_enhanced = 1;
+    if (length < (DWORD)(base + 10)) return;
 
-        // 触控板（蓝牙报告 >= 36 字节才有 Touch1 数据）
-        if (length >= 36) {
-            ds_touch_x = dsReport[33] | ((dsReport[34] & 0x0F) << 8);  // X 0-1919
-            ds_touch_y = (dsReport[34] >> 4) | (dsReport[35] << 4);     // Y 0-1079
-            // 蓝牙无接触时 Touch1 坐标为 0；有接触则坐标有效
-            ds_touch_present = (ds_touch_x != 0 || ds_touch_y != 0);
-            ds_tpad_pressed = (dsReport[2] & 0x20) != 0;                // byte 2 bit5 = 触摸板按压
-        } else {
-            ds_touch_present = 0;
+    next.sThumbLX = ((int)dsReport[base + 0] - 128) * 256;
+    next.sThumbLY = (128 - (int)dsReport[base + 1]) * 255;
+    next.sThumbRX = ((int)dsReport[base + 2] - 128) * 256;
+    next.sThumbRY = (128 - (int)dsReport[base + 3]) * 255;
+    next.bLeftTrigger = dsReport[base + 4];
+    next.bRightTrigger = dsReport[base + 5];
+    // 完整按键映射（DualSense → XInput），这样模拟光标的触发键/鼠标键能在 PS 手柄上识别
+    // base+7: bit 0-3 = D-Pad(0-7方向,8=中间), bit 4 = Square, bit 5 = Cross, bit 6 = Circle, bit 7 = Triangle
+    // base+8: bit 0 = L1, bit 1 = R1, bit 2 = L2Btn, bit 3 = R2Btn, bit 4 = Create, bit 5 = Options, bit 6 = L3, bit 7 = R3
+    BYTE b8 = dsReport[base + 7];
+    BYTE b9 = dsReport[base + 8];
+    WORD btns = 0;
+    if (b8 & 0x10) btns |= XINPUT_GAMEPAD_X;              // Square → X
+    if (b8 & 0x20) btns |= XINPUT_GAMEPAD_A;              // Cross → A
+    if (b8 & 0x40) btns |= XINPUT_GAMEPAD_B;              // Circle → B
+    if (b8 & 0x80) btns |= XINPUT_GAMEPAD_Y;              // Triangle → Y
+    if (b9 & 0x01) btns |= XINPUT_GAMEPAD_LEFT_SHOULDER;  // L1 → LB
+    if (b9 & 0x02) btns |= XINPUT_GAMEPAD_RIGHT_SHOULDER; // R1 → RB
+    if (b9 & 0x10) btns |= XINPUT_GAMEPAD_BACK;           // Create → Back
+    if (b9 & 0x20) btns |= XINPUT_GAMEPAD_START;          // Options → Start
+    if (b9 & 0x40) btns |= XINPUT_GAMEPAD_LEFT_THUMB;     // L3
+    if (b9 & 0x80) btns |= XINPUT_GAMEPAD_RIGHT_THUMB;    // R3
+    // D-Pad（byte 8 低 4 位：0=N 1=NE 2=E 3=SE 4=S 5=SW 6=W 7=NW 8=中间）
+    BYTE dpad = b8 & 0x0F;
+    if (dpad == 0 || dpad == 1 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_UP;
+    if (dpad == 1 || dpad == 2 || dpad == 3) btns |= XINPUT_GAMEPAD_DPAD_RIGHT;
+    if (dpad == 3 || dpad == 4 || dpad == 5) btns |= XINPUT_GAMEPAD_DPAD_DOWN;
+    if (dpad == 5 || dpad == 6 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_LEFT;
+    next.wButtons = btns;
+
+    // 触控板：载荷 base+32 是触摸计数（bit7=1 表示没触点），base+33..35 是 X/Y
+    if (length >= (DWORD)(base + 36)) {
+        int tid = dsReport[base + 32];
+        int rawX = dsReport[base + 33] | ((dsReport[base + 34] & 0x0F) << 8);   // X 0-1919
+        int rawY = (dsReport[base + 34] >> 4) | (dsReport[base + 35] << 4);     // Y 0-1079
+        // 蓝牙未切增强时 0x01 报告里这段恒为 0。这种全 0 必须当成"无触点"，
+        // 否则会被判成"手指常年按在左上角"，光标每帧都被拉回 (0,0)
+        int has_touch_field = (tid != 0 || rawX != 0 || rawY != 0);
+        ds_touch_present = has_touch_field && (tid & 0x80) == 0;
+        ds_touch_x = rawX;
+        ds_touch_y = rawY;
+        ds_tpad_pressed = (dsReport[base + 9] & 0x02) != 0;   // 触控板物理按下（base+9 的 bit 1）
+        // 以下都是诊断输出，归入「输入诊断日志」开关；关闭时不置位 done 标志，
+        // 打开开关后仍能 dump 一次
+        if (g_input_debug) {
+            if (ds_bluetooth && !has_touch_field && !g_bt_notouch_noted) {
+                g_bt_notouch_noted = 1;
+                log_line("[DualSense] 蓝牙报告里没有触控字段（增强报告没切成功）");
+            }
+            DWORD dumpLen = length < 64 ? length : (DWORD)64;
+            // 每个连接先 dump 首帧，再 dump 首次真触摸。蓝牙下要是压根没有"首次触摸"这行，
+            // 首帧的 hex 就是唯一能看出报告结构的证据
+            if (!g_frame_diag_done) {
+                g_frame_diag_done = 1;
+                char b[320];
+                int used = _snprintf_s(b, sizeof(b), _TRUNCATE,
+                    "[DualSense] %s首帧 id=%02X len=%u 报告=",
+                    ds_bluetooth ? "蓝牙" : "USB", dsReport[0], (unsigned)length);
+                if (used < 0) used = 0;
+                used = append_hex(b, (int)sizeof(b), used, dsReport, dumpLen);
+                log_line(b);
+            }
+            if (!g_touch_diag_done && (ds_touch_present || ds_tpad_pressed)) {
+                g_touch_diag_done = 1;
+                char b[320];
+                int used = _snprintf_s(b, sizeof(b), _TRUNCATE,
+                    "[DualSense] %s首次触摸: id=%02X x=%02X %02X y=%02X 按压=%d len=%u 报告=",
+                    ds_bluetooth ? "蓝牙" : "USB",
+                    dsReport[base + 32], dsReport[base + 33], dsReport[base + 34], dsReport[base + 35],
+                    ds_tpad_pressed ? 1 : 0, (unsigned)length);
+                if (used < 0) used = 0;
+                used = append_hex(b, (int)sizeof(b), used, dsReport, dumpLen);
+                log_line(b);
+            }
         }
     } else {
-        // ---- USB 报告 ID 0x01 ----
-        if (dsReport[0] != 1 || length < 11) return;
-        next.sThumbLX = ((int)dsReport[1] - 128) * 256;
-        next.sThumbLY = (128 - (int)dsReport[2]) * 255;
-        next.sThumbRX = ((int)dsReport[3] - 128) * 256;
-        next.sThumbRY = (128 - (int)dsReport[4]) * 255;
-        next.bLeftTrigger = dsReport[5];
-        next.bRightTrigger = dsReport[6];
-        // 完整按键映射（DualSense → XInput），这样模拟光标的触发键/鼠标键能在 PS 手柄上识别
-        // byte 8: bit 0-3 = D-Pad(0-7方向,8=中间), bit 4 = Square, bit 5 = Cross, bit 6 = Circle, bit 7 = Triangle
-        // byte 9: bit 0 = L1, bit 1 = R1, bit 2 = L2Btn, bit 3 = R2Btn, bit 4 = Create, bit 5 = Options, bit 6 = L3, bit 7 = R3
-        BYTE b8 = dsReport[8];
-        BYTE b9 = dsReport[9];
-        WORD btns = 0;
-        if (b8 & 0x10) btns |= XINPUT_GAMEPAD_X;              // Square → X
-        if (b8 & 0x20) btns |= XINPUT_GAMEPAD_A;              // Cross → A
-        if (b8 & 0x40) btns |= XINPUT_GAMEPAD_B;              // Circle → B
-        if (b8 & 0x80) btns |= XINPUT_GAMEPAD_Y;              // Triangle → Y
-        if (b9 & 0x01) btns |= XINPUT_GAMEPAD_LEFT_SHOULDER;  // L1 → LB
-        if (b9 & 0x02) btns |= XINPUT_GAMEPAD_RIGHT_SHOULDER; // R1 → RB
-        if (b9 & 0x10) btns |= XINPUT_GAMEPAD_BACK;           // Create → Back
-        if (b9 & 0x20) btns |= XINPUT_GAMEPAD_START;          // Options → Start
-        if (b9 & 0x40) btns |= XINPUT_GAMEPAD_LEFT_THUMB;     // L3
-        if (b9 & 0x80) btns |= XINPUT_GAMEPAD_RIGHT_THUMB;    // R3
-        // D-Pad（byte 8 低 4 位：0=N 1=NE 2=E 3=SE 4=S 5=SW 6=W 7=NW 8=中间）
-        BYTE dpad = b8 & 0x0F;
-        if (dpad == 0 || dpad == 1 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_UP;
-        if (dpad == 1 || dpad == 2 || dpad == 3) btns |= XINPUT_GAMEPAD_DPAD_RIGHT;
-        if (dpad == 3 || dpad == 4 || dpad == 5) btns |= XINPUT_GAMEPAD_DPAD_DOWN;
-        if (dpad == 5 || dpad == 6 || dpad == 7) btns |= XINPUT_GAMEPAD_DPAD_LEFT;
-        next.wButtons = btns;
-
-        // 触控板（完整 USB 报告 length >= 37 才有触控板数据，否则视为无触点）
-        if (length >= 37) {
-            // Touch 1 ID 字节：bit 7 = 0 表示有触点（ID 0-127），bit 7 = 1 表示无触点（ID 128-255）
-            ds_touch_present = (dsReport[33] & 0x80) == 0;
-            ds_touch_x = dsReport[34] | ((dsReport[35] & 0x0F) << 8);   // X 0-1919
-            ds_touch_y = (dsReport[35] >> 4) | (dsReport[36] << 4);      // Y 0-1079
-            ds_tpad_pressed = (dsReport[10] & 0x02) != 0;                // 触控板物理按下（byte 10 bit 1）
-        } else {
-            ds_touch_present = 0;
+        ds_touch_present = 0;
+        if (g_input_debug && !g_frame_diag_done) {
+            g_frame_diag_done = 1;
+            char b[160];
+            _snprintf_s(b, sizeof(b), _TRUNCATE,
+                "[DualSense] %s报告只有 %u 字节，不含触控板数据",
+                ds_bluetooth ? "蓝牙" : "USB", (unsigned)length);
+            log_line(b);
         }
     }
 
     dsGamepad = next;
     dsLastReport = GetTickCount();
+    g_ds_live = 1;
 }
 
 static int ds_read(void) {
@@ -919,48 +1145,122 @@ static int keymouse_active(void) {
     return 0;
 }
 
-// 切换模式（带去抖：连续确认才切）
+// 切换模式（以游戏里的真实模式为准）
 static void switch_mode(int target) {
-    if (g_current_mode == target) return;
     if (!g_m_change) return;
+    // 不能只比本地缓存：切场景/进游戏时游戏会自己把控制模式重置成键鼠，
+    // 缓存在这之后仍是手柄，于是永远不再重报，表现为进游戏后手柄完全没反应
+    if (g_m_getctrl) {
+        int actual = call_static_int(g_m_getctrl);
+        if (actual == MODE_GAMEPAD || actual == MODE_KEYMOUSE) {
+            if (actual != g_current_mode && g_input_debug) {
+                char b[128];
+                _snprintf_s(b, sizeof(b), _TRUNCATE,
+                    "[切换] 游戏实际模式(%d) 与缓存(%d) 不一致，以游戏为准", actual, g_current_mode);
+                log_line(b);
+            }
+            g_current_mode = actual;
+        }
+    }
+    if (g_current_mode == target) return;
+    // 游戏读回来的值和设置值长期打架时别每帧重发，500ms 一次
+    static DWORD last_apply = 0;
+    static int last_target = -1;
+    DWORD now = GetTickCount();
+    int repeat = (target == last_target);
+    if (repeat && now - last_apply < 500) return;
+    last_apply = now;
+    last_target = target;
     call_static_void(g_m_change, target);
     g_current_mode = target;
+    if (repeat && !g_input_debug) return;
     char b[128];
     _snprintf_s(b, sizeof(b), _TRUNCATE, "[切换] -> %s模式(%d)", target == MODE_GAMEPAD ? "手柄" : "键鼠", target);
     log_line(b);
 }
 
+// 失败路径集中提示：每 5 秒最多一条，否则 poll 频率下会刷爆日志
+static void bb_note(const char* why) {
+    DWORD now = GetTickCount();
+    if (now - g_bb_note_tick < 5000) return;
+    g_bb_note_tick = now;
+    char b[220];
+    _snprintf_s(b, sizeof(b), _TRUNCATE,
+        "[输入] 失焦补丁未生效（%s），已尝试 %d 次，继续重试", why, g_bb_attempts);
+    log_line(b);
+}
+
 // 把 InputSystem 的失焦行为改成 IgnoreFocus(2)：
-// 默认行为是窗口失焦时重置并禁用 HID 设备，回到前台后设备状态不会重建，
+// 默认行为是窗口失焦时重置并禁用输入设备，回到前台后设备状态不会重建，
 // 表现为手柄一直不动、必须拔插一次。改成 IgnoreFocus 后设备全程不被禁用。
-static void patch_background_behavior(void) {
-    if (!g_m_bb_set) {
-        if (g_bb_tries++ > 300) return;
-        void* domain = ((fn0)g_table[IDX_DOMAIN_GET])();
-        void* settings_cls = find_class("InputSettings", domain);
-        void* system_cls = find_class("InputSystem", domain);
-        if (!settings_cls || !system_cls) return;
-        g_m_bb_get = find_method(settings_cls, "get_backgroundBehavior");
-        g_m_bb_set = find_method(settings_cls, "set_backgroundBehavior");
-        g_m_settings_get = find_method(system_cls, "get_settings");
-        if (!g_m_bb_set || !g_m_settings_get) {
-            log_line("[FAIL] InputSettings.backgroundBehavior 反射缓存失败");
-            g_bb_tries = 999;
-            return;
-        }
-        log_line("[OK] 已缓存 InputSettings.backgroundBehavior（失焦行为）");
+// 只在 PS 手柄在场时才打补丁：Xbox（XInput）实测只有启动时需要重连，切屏不受影响，
+// 所以让它保持游戏原始行为，PS 拔掉后也把值回滚。
+// 不能放 init_cached（游戏会闪退），只能从 poll 里调，所以用时间节流而不是次数上限重试。
+static int bb_ensure_methods(void) {
+    if (g_m_bb_set && g_m_settings_get) return 1;
+    void* domain = ((fn0)g_table[IDX_DOMAIN_GET])();
+    void* settings_cls = find_class("InputSettings", domain);
+    void* system_cls = find_class("InputSystem", domain);
+    if (!settings_cls || !system_cls) {
+        bb_note("找不到 InputSettings / InputSystem 类");
+        return 0;
     }
+    g_m_bb_get = find_method(settings_cls, "get_backgroundBehavior");
+    g_m_bb_set = find_method(settings_cls, "set_backgroundBehavior");
+    g_m_settings_get = find_method(system_cls, "get_settings");
+    if (!g_m_bb_set || !g_m_settings_get) {
+        g_m_bb_get = NULL;
+        g_m_bb_set = NULL;
+        g_m_settings_get = NULL;
+        bb_note("反射方法匹配失败");
+        return 0;
+    }
+    log_line("[OK] 已缓存 InputSettings.backgroundBehavior（失焦行为）");
+    return 1;
+}
+
+static int sync_background_behavior(void) {
+    if (g_bb_applied) return 1;
+
+    DWORD now = GetTickCount();
+    if (g_bb_next_try && (int)(now - g_bb_next_try) < 0) return 0;
+    g_bb_next_try = now + 500;
+    g_bb_attempts++;
+
+    if (!bb_ensure_methods()) return 0;
     void* settings = call_static_obj(g_m_settings_get);
-    if (!settings) return;
+    if (!settings) {
+        bb_note("InputSystem.get_settings() 返回空");
+        return 0;
+    }
     int old = g_m_bb_get ? call_obj_int(g_m_bb_get, settings) : -1;
-    if (old == 2) return;
+    if (old == 2) {
+        g_bb_applied = 1;
+        log_line("[输入] backgroundBehavior 已是 2（IgnoreFocus），无需改动");
+        return 1;
+    }
     call_obj_void(g_m_bb_set, settings, 2);
-    int now = g_m_bb_get ? call_obj_int(g_m_bb_get, settings) : -1;
-    char b[160];
+    int cur = g_m_bb_get ? call_obj_int(g_m_bb_get, settings) : -1;
+    char b[200];
     _snprintf_s(b, sizeof(b), _TRUNCATE,
         "[输入] backgroundBehavior: %d -> %d (2=IgnoreFocus，失焦不再禁用设备)",
-        old, now);
+        old, cur);
     log_line(b);
+    g_bb_applied = (cur == 2);
+    g_bb_owned = g_bb_applied;
+    return 1;
+}
+
+// PS 手柄不在场时把失焦行为交还给游戏，Xbox 走游戏原始逻辑
+static void restore_background_behavior(void) {
+    if (!g_bb_applied || !g_bb_owned) return;
+    if (!bb_ensure_methods()) return;
+    void* settings = call_static_obj(g_m_settings_get);
+    if (!settings) return;
+    call_obj_void(g_m_bb_set, settings, 0);
+    g_bb_applied = 0;
+    g_bb_owned = 0;
+    log_line("[输入] PS 手柄不在场，backgroundBehavior 恢复为 0（Xbox 用游戏原始行为）");
 }
 
 // 切屏回来后强制游戏重新应用一次控制模式，逼它重建设备绑定
@@ -983,8 +1283,13 @@ static void resync_mode(void) {
 static void poll(void) {
     if (!g_cls || !g_m_change) return;
 
-    // 尽早关掉失焦禁用设备的行为，避免第一次切屏就把手柄弄死
-    patch_background_behavior();
+    // 输入诊断日志开关（含触控板/DS5 报告诊断），每帧刷一次，切开关不用重启游戏
+    g_input_debug = read_reg("InputDebug");
+
+    // 失焦补丁只给 PS 手柄用，Xbox 保持游戏原始行为
+    int ds_here = ds_present();
+    if (ds_here) sync_background_behavior();
+    else restore_background_behavior();
 
     // 工具箱关闭标志：恢复 hook + 子类化，卸载 DLL
     if (read_reg("Shutdown")) {
@@ -1008,8 +1313,7 @@ static void poll(void) {
     // 焦点恢复后的第一帧：重新上报控制模式，让游戏重建手柄设备绑定
     if (g_resync_pending) {
         g_resync_pending = 0;
-        patch_background_behavior();
-        resync_mode();
+        if (ds_here) resync_mode();
     }
 
     // 手柄双向切换开关检测（从注册表读）
@@ -1018,6 +1322,18 @@ static void poll(void) {
     if (gamepad_on) {
         int gp = gamepad_active();
         int km = keymouse_active();
+
+        // 输入状态变化时记一行，排查「切不动模式」时看这里（InputDebug=1 才打）
+        static int last_gp = -1, last_km = -1;
+        if (gp != last_gp || km != last_km) {
+            if (g_input_debug) {
+                char b[120];
+                _snprintf_s(b, sizeof(b), _TRUNCATE, "[输入] 手柄活动=%d 键盘活动=%d", gp, km);
+                log_line(b);
+            }
+            last_gp = gp;
+            last_km = km;
+        }
 
         if (gp && !km) {
             switch_mode(MODE_GAMEPAD);
@@ -1039,20 +1355,24 @@ static LRESULT CALLBACK hook_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int active = (LOWORD(wp) != WA_INACTIVE);
         if (!active && g_focused) {
             g_focused = 0;
-            ds_close();          // 失焦立刻放开 DualSense，别和游戏抢设备
-            g_resync_pending = 1;
-            log_line("[焦点] 窗口失焦，已释放 DualSense");
+            if (g_ds_present) {
+                ds_close();          // 失焦立刻放开 DualSense，别和游戏抢设备
+                g_resync_pending = 1;
+                log_line("[焦点] 窗口失焦，已释放 DualSense");
+            }
         } else if (active && !g_focused) {
             g_focused = 1;
-            log_line("[焦点] 窗口回到前台");
+            if (g_ds_present) log_line("[焦点] 窗口回到前台");
         }
     } else if (msg == WM_SETFOCUS && !g_focused) {
         g_focused = 1;
     } else if (msg == WM_KILLFOCUS && g_focused) {
         g_focused = 0;
-        ds_close();
-        g_resync_pending = 1;
-        log_line("[焦点] 窗口失焦，已释放 DualSense");
+        if (g_ds_present) {
+            ds_close();
+            g_resync_pending = 1;
+            log_line("[焦点] 窗口失焦，已释放 DualSense");
+        }
     }
     if (msg == WM_REFLECT && !g_done) {
         InterlockedExchange(&g_done, 1);
