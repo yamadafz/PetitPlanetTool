@@ -6,7 +6,10 @@ rem   publish\self-contained\...exe  bundles the .NET runtime, runs anywhere (la
 rem   publish\framework\...exe       needs .NET 10 Desktop Runtime installed (small)
 rem
 rem Usage:
-rem   build_exe.bat                    interactive menu
+rem   build_exe.bat                    test build, same as --test
+rem   build_exe.bat --menu             interactive menu
+rem   build_exe.bat --test             testing build: framework-dependent only (fast)
+rem   build_exe.bat --pack             release build: self-contained only
 rem   build_exe.bat --all              build both
 rem   build_exe.bat --self             build only the self-contained one
 rem   build_exe.bat --fw               build only the framework-dependent one
@@ -43,30 +46,40 @@ if defined APPVER (
     echo [OK] version override: !APPVER!
 )
 
-if not defined MODE goto :menu
+if not defined MODE goto :fw
+if /i "%MODE%"=="--menu" goto :menu
+if /i "%MODE%"=="-m"    goto :menu
 goto :dispatch
 
 :menu
 echo   Which build?
-echo     1  both            self-contained + framework-dependent
-echo     2  self-contained  no .NET runtime needed, large file
-echo     3  framework       needs .NET 10 Desktop Runtime, small file
+echo     1  test            framework-dependent only, fast  ^(for testing^)
+echo     2  pack            self-contained only             ^(for release^)
+echo     3  both            self-contained + framework-dependent
+echo     4  self-contained  no .NET runtime needed, large file
+echo     5  framework       needs .NET 10 Desktop Runtime, small file
 echo.
 set "PICK="
-set /p "PICK=Enter 1/2/3 [1]: "
+set /p "PICK=Enter 1/2/3/4/5 [1]: "
 if not defined PICK set "PICK=1"
-if "%PICK%"=="1" goto :both
+if "%PICK%"=="1" goto :fw
 if "%PICK%"=="2" goto :self
-if "%PICK%"=="3" goto :fw
+if "%PICK%"=="3" goto :both
+if "%PICK%"=="4" goto :self
+if "%PICK%"=="5" goto :fw
 echo [FAIL] invalid choice: %PICK%
 exit /b 1
 
 :dispatch
+if /i "%MODE%"=="--test" goto :fw
+if /i "%MODE%"=="-t"    goto :fw
+if /i "%MODE%"=="--pack" goto :self
+if /i "%MODE%"=="-p"    goto :self
 if /i "%MODE%"=="--all"  goto :both
 if /i "%MODE%"=="--self" goto :self
 if /i "%MODE%"=="--fw"   goto :fw
 echo [FAIL] unknown option: %MODE%
-echo        use --all, --self or --fw
+echo        use --test, --pack, --all, --self or --fw
 exit /b 1
 
 :both
@@ -126,8 +139,12 @@ exit /b 0
 :done
 echo.
 echo === output ===
-echo   publish\self-contained\PetitPlanetTool_without-net.exe   no .NET runtime needed
-echo   publish\framework\PetitPlanetTool_with-net.exe          needs .NET 10 Desktop Runtime
-for %%f in ("%ROOT%publish\self-contained\*.exe") do echo     self-contained: %%~nxf  %%~zf bytes
-for %%f in ("%ROOT%publish\framework\*.exe")      do echo     framework:      %%~nxf  %%~zf bytes
+if exist "%ROOT%publish\self-contained\*.exe" (
+    echo   publish\self-contained\PetitPlanetTool_without-net.exe   no .NET runtime needed
+    for %%f in ("%ROOT%publish\self-contained\*.exe") do echo     self-contained: %%~nxf  %%~zf bytes
+)
+if exist "%ROOT%publish\framework\*.exe" (
+    echo   publish\framework\PetitPlanetTool_with-net.exe          needs .NET 10 Desktop Runtime
+    for %%f in ("%ROOT%publish\framework\*.exe")      do echo     framework:      %%~nxf  %%~zf bytes
+)
 endlocal
