@@ -105,6 +105,12 @@ build_exe.bat --self   :: 只出自包含版
 build_exe.bat --fw     :: 只出框架依赖版
 ```
 
+版本号默认取 `PetitPlanetTool.csproj` 里的 `<Version>`，显示在标题栏和「关于」窗口；打包时临时指定：
+
+```
+build_exe.bat --all -v 2.6.0
+```
+
 产物：
 
 | 文件 | 体积 | 运行要求 |

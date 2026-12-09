@@ -14,6 +14,7 @@
     <AssemblyTitle>星布谷地工具箱</AssemblyTitle>
     <Description>星布谷地 FPS 解锁 + 手柄模式工具</Description>
     <Version>2.5.13</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Company>B站Yamada</Company>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>

@@ -6,13 +6,42 @@ rem   publish\self-contained\...exe  bundles the .NET runtime, runs anywhere (la
 rem   publish\framework\...exe       needs .NET 10 Desktop Runtime installed (small)
 rem
 rem Usage:
-rem   build_exe.bat            interactive menu
-rem   build_exe.bat --all      build both
-rem   build_exe.bat --self     build only the self-contained one
-rem   build_exe.bat --fw       build only the framework-dependent one
+rem   build_exe.bat                    interactive menu
+rem   build_exe.bat --all              build both
+rem   build_exe.bat --self             build only the self-contained one
+rem   build_exe.bat --fw               build only the framework-dependent one
+rem   build_exe.bat --all -v 2.6.0     also stamp the version shown in the UI title bar
+rem
+rem Version defaults to the <Version> value in PetitPlanetTool.csproj.
 
 set "ROOT=%~dp0"
-set "MODE=%~1"
+set "MODE="
+set "APPVER="
+
+:parse
+if "%~1"=="" goto :parsed
+if /i "%~1"=="-v"        (
+    set "APPVER=%~2"
+    shift
+    shift
+    goto :parse
+)
+if /i "%~1"=="--version" (
+    set "APPVER=%~2"
+    shift
+    shift
+    goto :parse
+)
+if not defined MODE set "MODE=%~1"
+shift
+goto :parse
+
+:parsed
+set "VERARG="
+if defined APPVER (
+    set "VERARG=-p:Version=!APPVER!"
+    echo [OK] version override: !APPVER!
+)
 
 if not defined MODE goto :menu
 goto :dispatch
@@ -73,7 +102,7 @@ exit /b %errorlevel%
 echo.
 echo === self-contained (no .NET runtime needed) ===
 if exist "%ROOT%publish\self-contained" rmdir /s /q "%ROOT%publish\self-contained"
-dotnet publish "%ROOT%PetitPlanetTool.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:AssemblyName=PetitPlanetTool_without-net -o "%ROOT%publish\self-contained"
+dotnet publish "%ROOT%PetitPlanetTool.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:AssemblyName=PetitPlanetTool_without-net %VERARG% -o "%ROOT%publish\self-contained"
 if errorlevel 1 (
     echo [FAIL] self-contained publish failed
     exit /b 1
@@ -86,7 +115,7 @@ echo.
 echo === framework-dependent (needs .NET 10 Desktop Runtime) ===
 if exist "%ROOT%publish\framework" rmdir /s /q "%ROOT%publish\framework"
 rem NETSDK1176: compression is only supported for self-contained single-file bundles
-dotnet publish "%ROOT%PetitPlanetTool.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -p:AssemblyName=PetitPlanetTool_with-net -o "%ROOT%publish\framework"
+dotnet publish "%ROOT%PetitPlanetTool.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -p:AssemblyName=PetitPlanetTool_with-net %VERARG% -o "%ROOT%publish\framework"
 if errorlevel 1 (
     echo [FAIL] framework-dependent publish failed
     exit /b 1

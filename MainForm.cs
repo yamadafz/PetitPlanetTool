@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
+using System.Reflection;
 using System.Windows.Forms;
 
 namespace PetitPlanetTool
@@ -21,6 +22,21 @@ namespace PetitPlanetTool
         private static readonly Color Red = Color.FromArgb(0xFF, 0x5C, 0x5C);
 
         private const string GameProcess = "PetitPlanet";
+
+        // 编译期由 csproj 的 <Version> 决定，可在命令行用 -p:Version=x.y.z 覆盖
+        internal static readonly string AppVersion = ReadAppVersion();
+
+        private static string ReadAppVersion()
+        {
+            var asm = typeof(MainForm).Assembly;
+            var info = asm.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            if (!string.IsNullOrWhiteSpace(info))
+            {
+                var plus = info.IndexOf('+');
+                return plus > 0 ? info[..plus] : info;
+            }
+            return asm.GetName().Version?.ToString(3) ?? "0.0.0";
+        }
 
         private readonly MemoryService _memory = new();
         private GamepadService _gamepad;
@@ -264,6 +280,17 @@ namespace PetitPlanetTool
                 BackColor = Color.FromArgb(0x24, 0x25, 0x31)
             };
             titleBar.Controls.Add(_titleLabel);
+
+            var verLabel = new Label
+            {
+                Text = "v" + AppVersion,
+                ForeColor = TextSub,
+                Font = new Font("Microsoft YaHei UI", 8.5F),
+                AutoSize = true,
+                Location = new Point(_titleLabel.Right + 8, 18),
+                BackColor = Color.FromArgb(0x24, 0x25, 0x31)
+            };
+            titleBar.Controls.Add(verLabel);
 
             var closeBtn = MakeTitleButton("✕", Red, (s, e) => Close());
             closeBtn.Tag = 44;
@@ -1325,7 +1352,7 @@ namespace PetitPlanetTool
 
             var ver = new Label
             {
-                Text = "版本 " + Application.ProductVersion,
+                Text = "版本 " + AppVersion,
                 ForeColor = Accent,
                 Font = new Font("Microsoft YaHei UI", 10F),
                 AutoSize = true,
