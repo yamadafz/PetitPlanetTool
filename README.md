@@ -20,7 +20,7 @@
 
 ---
 <p align="center">
-  <img src="main.png" width="660" height="1270" alt="png"/>
+  <img src="main.png" width="330" height="635" alt="png"/>
 </p>
 ## 功能
 
