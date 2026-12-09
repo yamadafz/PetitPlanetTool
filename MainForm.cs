@@ -686,6 +686,9 @@ namespace PetitPlanetTool
                 // 游戏真没了：释放内存写入句柄 + 地址，避免重开游戏残留旧状态
                 if (_fpsAttached || _memory.Attached) { _memory.Detach(); _fpsAttached = false; }
 
+                // 游戏退出后清掉临时目录里积压的旧 DLL（当前这份留着给下次注入用）
+                GamepadService.CleanupOldDlls(_gamepad.DllPath);
+
                 // 游戏退出后自动退出工具箱
                 if (_autoExit && _gameSeen) { Close(); return; }
                 _gameSeen = false;
@@ -984,6 +987,17 @@ namespace PetitPlanetTool
                 BackColor = Bg
             };
 
+            var openDirBtn = MakeButton("打开日志位置", (s, e) =>
+            {
+                string dir = System.IO.Path.GetDirectoryName(LogPath)!;
+                string arg = System.IO.File.Exists(LogPath) ? $"/select,\"{LogPath}\"" : $"\"{dir}\"";
+                try
+                {
+                    Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = arg, UseShellExecute = true });
+                }
+                catch { }
+            }, 112);
+
             Button pauseBtn = null!;
             pauseBtn = MakeButton("暂停滚动", (s, e) =>
             {
@@ -1002,6 +1016,7 @@ namespace PetitPlanetTool
 
             var closeLogBtn = MakeButton("关闭", (s, e) => form.Close(), 64);
 
+            btns.Controls.Add(openDirBtn);
             btns.Controls.Add(pauseBtn);
             btns.Controls.Add(clearBtn);
             btns.Controls.Add(closeLogBtn);
@@ -1413,6 +1428,9 @@ namespace PetitPlanetTool
                 return;
             }
 
+
+            // 启动游戏前清掉临时目录里积压的旧 DLL（当前这份留着，等会儿注入用）
+            GamepadService.CleanupOldDlls(_gamepad.DllPath);
 
             try
             {

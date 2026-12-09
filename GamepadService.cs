@@ -19,17 +19,46 @@ namespace PetitPlanetTool
         public string LastError { get; private set; } = string.Empty;
         public bool Injected { get; private set; }
 
+        private const string DllPrefix = "PetitPlanetTool_gamepad_";
+
         private string _dllPath;
+
+        /// <summary>当前这次释放出来的 DLL 路径</summary>
+        public string DllPath => _dllPath;
 
         public GamepadService()
         {
+            CleanupOldDlls(null);
             _dllPath = ExtractDll();
+        }
+
+        /// <summary>删除临时目录里旧的 gamepad DLL；游戏进程还加载着的会删不掉，直接跳过</summary>
+        public static int CleanupOldDlls(string keepPath)
+        {
+            int deleted = 0;
+            try
+            {
+                var temp = System.IO.Path.GetTempPath();
+                foreach (var file in System.IO.Directory.GetFiles(temp, DllPrefix + "*.dll"))
+                {
+                    if (keepPath != null && string.Equals(file, keepPath, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    try
+                    {
+                        System.IO.File.Delete(file);
+                        deleted++;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return deleted;
         }
 
         /// <summary>从嵌入资源释放 gamepad_hook.dll 到临时目录（每次随机文件名，避免旧 DLL 残留导致 LoadLibrary 不重新加载）</summary>
         private static string ExtractDll()
         {
-            var name = "PetitPlanetTool_gamepad_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".dll";
+            var name = DllPrefix + Guid.NewGuid().ToString("N").Substring(0, 8) + ".dll";
             var tempPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), name);
             try
             {

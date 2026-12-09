@@ -60,6 +60,9 @@ static void init_logpath(void) {
 static void log_line(const char* fmt, ...) {
     FILE* f = fopen(g_logpath, "a");
     if (f) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        fprintf(f, "[%02u:%02u:%02u.%03u] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
         va_list ap;
         va_start(ap, fmt);
         vfprintf(f, fmt, ap);
@@ -84,6 +87,14 @@ static volatile int g_current_mode = -1;
 
 static void* g_m_touch_enable = NULL;  // OldInput.set_multiTouchEnabled
 static volatile int g_touch_flag = -1; // 触屏模式标志缓存（-1 未初始化）
+
+static volatile int g_focused = 1;         // 窗口是否有焦点（失焦期间释放 DualSense 句柄）
+static volatile int g_resync_pending = 0;  // 焦点恢复后需要重新上报一次控制模式
+
+static void* g_m_bb_get = NULL;       // InputSettings.get_backgroundBehavior
+static void* g_m_bb_set = NULL;       // InputSettings.set_backgroundBehavior
+static void* g_m_settings_get = NULL; // InputSystem.get_settings
+static volatile int g_bb_tries = 0;   // 补丁尝试次数（0 表示还没首次尝试）
 
 // 手柄模拟鼠标状态
 static int g_click_down = 0;   // 鼠标按下键边沿检测
@@ -168,6 +179,7 @@ static void ds_close(void) {
     ds_bluetooth = 0;
     ZeroMemory(&dsGamepad, sizeof(dsGamepad));
     dsLastReport = 0;
+    dsLastScan = 0;   // 允许立刻重新扫描，焦点回来时不用等节流
 }
 
 static void ds_find(void) {
@@ -321,6 +333,8 @@ static void ds_decode(DWORD length) {
 }
 
 static int ds_read(void) {
+    // 失焦期间不碰 HID：游戏回前台要重建设备，此时抢着读会让它开不到句柄
+    if (!g_focused) return 0;
     if (dsController == INVALID_HANDLE_VALUE) ds_find();
     if (dsController == INVALID_HANDLE_VALUE) return 0;
 
@@ -601,6 +615,30 @@ static void call_static_void(void* method, int arg) {
     void* params[1] = { &arg };
     void* exc = NULL;
     invoke(method, NULL, params, &exc);
+}
+
+static void* call_static_obj(void* method) {
+    fn_invoke invoke = (fn_invoke)g_table[IDX_RUNTIME_INVOKE];
+    void* exc = NULL;
+    return invoke(method, NULL, NULL, &exc);
+}
+
+static int call_obj_int(void* method, void* obj) {
+    fn_invoke invoke = (fn_invoke)g_table[IDX_RUNTIME_INVOKE];
+    fn1 unbox = (fn1)g_table[IDX_OBJECT_UNBOX];
+    void* exc = NULL;
+    void* ret = invoke(method, obj, NULL, &exc);
+    if (exc || !ret) return -1;
+    void* p = unbox(ret);
+    if (!p) return -1;
+    return *(int*)p;
+}
+
+static void call_obj_void(void* method, void* obj, int arg) {
+    fn_invoke invoke = (fn_invoke)g_table[IDX_RUNTIME_INVOKE];
+    void* params[1] = { &arg };
+    void* exc = NULL;
+    invoke(method, obj, params, &exc);
 }
 
 static void init_cached(void) {
@@ -892,8 +930,61 @@ static void switch_mode(int target) {
     log_line(b);
 }
 
+// 把 InputSystem 的失焦行为改成 IgnoreFocus(2)：
+// 默认行为是窗口失焦时重置并禁用 HID 设备，回到前台后设备状态不会重建，
+// 表现为手柄一直不动、必须拔插一次。改成 IgnoreFocus 后设备全程不被禁用。
+static void patch_background_behavior(void) {
+    if (!g_m_bb_set) {
+        if (g_bb_tries++ > 300) return;
+        void* domain = ((fn0)g_table[IDX_DOMAIN_GET])();
+        void* settings_cls = find_class("InputSettings", domain);
+        void* system_cls = find_class("InputSystem", domain);
+        if (!settings_cls || !system_cls) return;
+        g_m_bb_get = find_method(settings_cls, "get_backgroundBehavior");
+        g_m_bb_set = find_method(settings_cls, "set_backgroundBehavior");
+        g_m_settings_get = find_method(system_cls, "get_settings");
+        if (!g_m_bb_set || !g_m_settings_get) {
+            log_line("[FAIL] InputSettings.backgroundBehavior 反射缓存失败");
+            g_bb_tries = 999;
+            return;
+        }
+        log_line("[OK] 已缓存 InputSettings.backgroundBehavior（失焦行为）");
+    }
+    void* settings = call_static_obj(g_m_settings_get);
+    if (!settings) return;
+    int old = g_m_bb_get ? call_obj_int(g_m_bb_get, settings) : -1;
+    if (old == 2) return;
+    call_obj_void(g_m_bb_set, settings, 2);
+    int now = g_m_bb_get ? call_obj_int(g_m_bb_get, settings) : -1;
+    char b[160];
+    _snprintf_s(b, sizeof(b), _TRUNCATE,
+        "[输入] backgroundBehavior: %d -> %d (2=IgnoreFocus，失焦不再禁用设备)",
+        old, now);
+    log_line(b);
+}
+
+// 切屏回来后强制游戏重新应用一次控制模式，逼它重建设备绑定
+static void resync_mode(void) {
+    if (!g_m_change) return;
+    int actual = g_m_getctrl ? call_static_int(g_m_getctrl) : -1;
+    if (actual != MODE_GAMEPAD && actual != MODE_KEYMOUSE) actual = MODE_KEYMOUSE;
+    if (actual == MODE_GAMEPAD) {
+        // 同值调用可能被游戏去重跳过，先切走再切回来
+        call_static_void(g_m_change, MODE_KEYMOUSE);
+    }
+    call_static_void(g_m_change, actual);
+    g_current_mode = actual;
+    char b[160];
+    _snprintf_s(b, sizeof(b), _TRUNCATE,
+        "[恢复] 重新上报控制模式(%d)（失焦后立即重报，此时窗口可能还在后台）", actual);
+    log_line(b);
+}
+
 static void poll(void) {
     if (!g_cls || !g_m_change) return;
+
+    // 尽早关掉失焦禁用设备的行为，避免第一次切屏就把手柄弄死
+    patch_background_behavior();
 
     // 工具箱关闭标志：恢复 hook + 子类化，卸载 DLL
     if (read_reg("Shutdown")) {
@@ -913,6 +1004,13 @@ static void poll(void) {
         else if (prev == 1) touch_mode_off();
     }
     if (g_touch_flag == 1) return;  // 触屏模式下，跳过手柄/键盘自动切换
+
+    // 焦点恢复后的第一帧：重新上报控制模式，让游戏重建手柄设备绑定
+    if (g_resync_pending) {
+        g_resync_pending = 0;
+        patch_background_behavior();
+        resync_mode();
+    }
 
     // 手柄双向切换开关检测（从注册表读）
     int gamepad_on = read_reg("GamepadMode");
@@ -937,6 +1035,25 @@ static void poll(void) {
 }
 
 static LRESULT CALLBACK hook_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ACTIVATE) {
+        int active = (LOWORD(wp) != WA_INACTIVE);
+        if (!active && g_focused) {
+            g_focused = 0;
+            ds_close();          // 失焦立刻放开 DualSense，别和游戏抢设备
+            g_resync_pending = 1;
+            log_line("[焦点] 窗口失焦，已释放 DualSense");
+        } else if (active && !g_focused) {
+            g_focused = 1;
+            log_line("[焦点] 窗口回到前台");
+        }
+    } else if (msg == WM_SETFOCUS && !g_focused) {
+        g_focused = 1;
+    } else if (msg == WM_KILLFOCUS && g_focused) {
+        g_focused = 0;
+        ds_close();
+        g_resync_pending = 1;
+        log_line("[焦点] 窗口失焦，已释放 DualSense");
+    }
     if (msg == WM_REFLECT && !g_done) {
         InterlockedExchange(&g_done, 1);
         log_line("===== 双向自动切换 v6 =====");
