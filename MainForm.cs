@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
+using System.Reflection;
 using System.Windows.Forms;
 
 namespace PetitPlanetTool
@@ -21,6 +22,21 @@ namespace PetitPlanetTool
         private static readonly Color Red = Color.FromArgb(0xFF, 0x5C, 0x5C);
 
         private const string GameProcess = "PetitPlanet";
+
+        // 编译期由 csproj 的 <Version> 决定，可在命令行用 -p:Version=x.y.z 覆盖
+        internal static readonly string AppVersion = ReadAppVersion();
+
+        private static string ReadAppVersion()
+        {
+            var asm = typeof(MainForm).Assembly;
+            var info = asm.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            if (!string.IsNullOrWhiteSpace(info))
+            {
+                var plus = info.IndexOf('+');
+                return plus > 0 ? info[..plus] : info;
+            }
+            return asm.GetName().Version?.ToString(3) ?? "0.0.0";
+        }
 
         private readonly MemoryService _memory = new();
         private GamepadService _gamepad;
@@ -42,9 +58,11 @@ namespace PetitPlanetTool
         private int _clickButton = 0x0080;    // 鼠标左键按键，默认 R3
         private int _wheelMode = 1;           // 滚轮方式：0=方向键 1=左摇杆（默认左摇杆）
         private int _cursorStick = 0;         // 控制光标摇杆：0=右摇杆 1=左摇杆（默认右摇杆）
+        private bool _dsNoCursor;             // PS5 手柄上屏蔽触发键模拟光标（改用触摸板）
         private bool _cursorBlockView;        // 呼出光标时切键鼠屏蔽视角（默认关，因切键鼠会导致部分界面呼不出鼠标）
         private int _touchSensitivity = 100;  // PS 手柄触控板灵敏度（30~300）
         private int _touchDeadzone = 0;       // PS 手柄触控板防抖像素（0~12）
+        private bool _dsEnhanced = false;     // 蓝牙增强模式（切 0x31 报告，触控板需要；个别情况下游戏读不到手柄）
         private bool _restoringConfig;        // 启动恢复开关状态时，抑制 CheckedChanged 副作用
         private bool _fpsEnabled;             // 帧率解锁开关持久化状态
         private bool _gamepadEnabled;         // 手柄模式开关持久化状态
@@ -56,6 +74,7 @@ namespace PetitPlanetTool
         private bool _gameSeen;               // 游戏是否出现过（自动退出用）
         private bool _autoExit;               // 游戏退出后自动退出工具箱
         private bool _autoStart;              // 启动工具箱时自动启动游戏
+        private bool _inputDebug;             // 打印输入诊断日志（默认关）
         private bool _bgFpsEnabled;           // 后台降帧开关
         private int _bgFps = 30;              // 后台降帧目标帧率
         private FlowLayoutPanel _scroll;      // 主内容流式容器
@@ -63,8 +82,19 @@ namespace PetitPlanetTool
         private NoWheelTrackBar _bgSlider;       // 后台降帧滑块
         private NoWheelTrackBar _sensSlider;     // 触控板灵敏度滑块
         private NoWheelTrackBar _deadSlider;     // 触控板防抖滑块
+        private CheckBox _dsEnhancedBox;      // 蓝牙增强模式复选框
         private CheckBox _autoStartBox;       // 自动启动游戏复选框
         private CheckBox _autoExitBox;        // 自动退出复选框
+        private CheckBox _inputDebugBox;      // 输入诊断日志复选框
+        private Form _logForm;                // 独立日志窗口（默认不打开）
+        private RichTextBox _logBox;          // 实时日志显示
+        private System.Windows.Forms.Timer _logTimer;
+        private Button _logPauseBtn;
+        private long _logOffset;              // 已读取到的文件字节位置
+        private bool _logInit;                // 是否已完成首次定位（跳过历史日志）
+        private bool _logPaused;              // 暂停滚动
+        private readonly System.Text.Decoder _logDecoder = System.Text.Encoding.UTF8.GetDecoder();
+        private static readonly string LogPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "PetitPlanetTool_gamepad.log");
 
         private readonly HideUIService _hideUI = new HideUIService(); // 隐藏界面（零注入）
         private ToggleSwitch _hideAllToggle;
@@ -124,20 +154,26 @@ namespace PetitPlanetTool
             }
         }
 
-        private static bool GamepadConnected()
+        /// 当前接着的手柄清单，给界面显示用
+        private static string DescribeGamepads()
         {
-            // DualSense (PS5) USB 手柄走 HID，不走 XInput，单独检测
-            if (DualSensePresence.IsConnected()) return true;
-            if (_xinputGetState == null) return false;
-            for (uint slot = 0; slot < 4; slot++)
+            var parts = new List<string>();
+            switch (DualSensePresence.Current)
             {
-                if (_xinputGetState(slot, out _) == 0)
-                    return true;
+                case DualSensePresence.Link.Usb: parts.Add("DualSense（USB）"); break;
+                case DualSensePresence.Link.Bluetooth: parts.Add("DualSense（蓝牙）"); break;
             }
-            return false;
+            if (_xinputGetState != null)
+            {
+                for (uint slot = 0; slot < 4; slot++)
+                {
+                    if (_xinputGetState(slot, out _) == 0)
+                        parts.Add($"Xbox 手柄（槽位 {slot + 1}）");
+                }
+            }
+            return parts.Count == 0 ? "手柄：未检测到" : "手柄：" + string.Join(" + ", parts);
         }
 
-        // 捕获手柄按下的按键（返回按键值，没有按下返回 0）
         // 捕获手柄按下的按键（含扳机）或键盘键，返回按键值，没有按下返回 0
         private static int CaptureGamepadButton()
         {
@@ -173,6 +209,7 @@ namespace PetitPlanetTool
             _gamepad = new GamepadService();
             LoadConfig();
             InitXInput();
+            DualSensePresence.StartMonitor();
 
             // 关闭软件时通知 DLL 恢复 hook 并卸载
             FormClosing += (s, e) =>
@@ -230,6 +267,12 @@ namespace PetitPlanetTool
             _pollTimer.Tick += (_, _) => Poll();
             _pollTimer.Start();
             Poll();
+
+            // 日志增量读取（与轮询分开，避免 100ms 频率下频繁开文件）
+            _logTimer = new System.Windows.Forms.Timer { Interval = 400 };
+            _logTimer.Tick += (_, _) => PumpLog();
+            _logTimer.Start();
+            PumpLog();
         }
 
         private void BuildUi()
@@ -249,23 +292,38 @@ namespace PetitPlanetTool
             };
             titleBar.Controls.Add(_titleLabel);
 
+            var verLabel = new Label
+            {
+                Text = "v" + AppVersion,
+                ForeColor = TextSub,
+                Font = new Font("Microsoft YaHei UI", 8.5F),
+                AutoSize = true,
+                Location = new Point(_titleLabel.Right + 8, 18),
+                BackColor = Color.FromArgb(0x24, 0x25, 0x31)
+            };
+            titleBar.Controls.Add(verLabel);
+
             var closeBtn = MakeTitleButton("✕", Red, (s, e) => Close());
+            closeBtn.Tag = 44;
             closeBtn.Location = new Point(ClientSize.Width - 44, 0);
             titleBar.Controls.Add(closeBtn);
 
             var minBtn = MakeTitleButton("—", TextSub, (s, e) => WindowState = FormWindowState.Minimized);
+            minBtn.Tag = 88;
             minBtn.Location = new Point(ClientSize.Width - 88, 0);
             titleBar.Controls.Add(minBtn);
 
             var aboutBtn = MakeTitleButton("关于", TextSub, (s, e) => ShowAbout());
             aboutBtn.Size = new Size(64, 44);
             aboutBtn.Font = new Font("Microsoft YaHei UI", 9F);
+            aboutBtn.Tag = 152;
             aboutBtn.Location = new Point(ClientSize.Width - 152, 0);
             titleBar.Controls.Add(aboutBtn);
 
             var resetBtn = MakeTitleButton("恢复默认", TextSub, (s, e) => RestoreDefaults());
             resetBtn.Size = new Size(88, 44);
             resetBtn.Font = new Font("Microsoft YaHei UI", 8F);
+            resetBtn.Tag = 248;
             resetBtn.Location = new Point(ClientSize.Width - 248, 0);
             titleBar.Controls.Add(resetBtn);
 
@@ -280,7 +338,7 @@ namespace PetitPlanetTool
                 Padding = new Padding(14, 12, 14, 12)
             };
 
-            // Dock 按反向 z-order 执行（后 Add 的先 Dock）：Fill 必须先 Add，Top 的标题栏后 Add
+            // Dock 按反向 z-order 执行（后 Add 的先 Dock）：Fill 必须先 Add，Top 的标题栏最后 Add
             Controls.Add(_scroll);
             Controls.Add(titleBar);
 
@@ -393,7 +451,7 @@ namespace PetitPlanetTool
             _gamepadDetect = new Label { Text = "手柄：未检测到", ForeColor = TextSub, AutoSize = true, Margin = new Padding(0) };
             var btnOpenLog = new Button
             {
-                Text = "打开日志", FlatStyle = FlatStyle.Flat,
+                Text = "运行日志", FlatStyle = FlatStyle.Flat,
                 FlatAppearance = { BorderSize = 0, MouseOverBackColor = CardHover },
                 BackColor = Card, ForeColor = Accent,
                 Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Underline),
@@ -446,6 +504,19 @@ namespace PetitPlanetTool
             };
             _deadSlider.ValueChanged += (s, e) => { _touchDeadzone = _deadSlider.Value; deadValue.Text = _deadSlider.Value + "px"; SaveTouchDeadzone(); };
             padCard.Controls.Add(_deadSlider);
+
+            // 蓝牙增强模式：只有切到 0x31 报告触控板才有数据；万一游戏因此读不到手柄，可关掉退回普通模式
+            _dsEnhancedBox = new CheckBox
+            {
+                Text = "蓝牙增强模式（触控板需要）",
+                ForeColor = TextMain,
+                BackColor = Card,
+                Checked = _dsEnhanced,
+                AutoSize = true,
+                Margin = new Padding(0, 4, 0, 0)
+            };
+            _dsEnhancedBox.CheckedChanged += (s, e) => { _dsEnhanced = _dsEnhancedBox.Checked; SaveDsEnhanced(); };
+            padCard.Controls.Add(_dsEnhancedBox);
 
             _scroll.Controls.Add(padCard);
 
@@ -569,6 +640,19 @@ namespace PetitPlanetTool
             _autoExitBox.CheckedChanged += (s, e) => { _autoExit = _autoExitBox.Checked; SaveAutoExit(); };
             bottomRow.Controls.Add(_autoExitBox);
 
+            // 输入诊断日志（手柄/键盘活动状态变化时打日志，默认关）
+            _inputDebugBox = new CheckBox
+            {
+                Text = "输入诊断日志",
+                ForeColor = TextMain,
+                BackColor = Bg,
+                Checked = _inputDebug,
+                AutoSize = true,
+                Margin = new Padding(40, 3, 0, 3)
+            };
+            _inputDebugBox.CheckedChanged += (s, e) => { _inputDebug = _inputDebugBox.Checked; SaveInputDebug(); };
+            bottomRow.Controls.Add(_inputDebugBox);
+
         }
 
         // 按内容实际高度调整窗口高度，保证所有卡片一页放下（不超过屏幕工作区高度）
@@ -624,10 +708,13 @@ namespace PetitPlanetTool
                 }
             }
 
-            // 手柄检测（与游戏是否运行无关，遍历 4 槽位）
-            bool gp = GamepadConnected();
-            _gamepadDetect.Text = gp ? "手柄：已检测到" : "手柄：未检测到";
-            _gamepadDetect.ForeColor = gp ? Green : TextSub;
+            // 手柄检测（与游戏是否运行无关）：显示当前连着的手柄型号与连接方式
+            string gpText = DescribeGamepads();
+            if (_gamepadDetect.Text != gpText)
+            {
+                _gamepadDetect.Text = gpText;
+                _gamepadDetect.ForeColor = gpText.Contains("未检测到") ? TextSub : Green;
+            }
 
             _scanRan = false;
             var proc = GetGame();
@@ -638,6 +725,9 @@ namespace PetitPlanetTool
 
                 // 游戏真没了：释放内存写入句柄 + 地址，避免重开游戏残留旧状态
                 if (_fpsAttached || _memory.Attached) { _memory.Detach(); _fpsAttached = false; }
+
+                // 游戏退出后清掉临时目录里积压的旧 DLL（当前这份留着给下次注入用）
+                GamepadService.CleanupOldDlls(_gamepad.DllPath);
 
                 // 游戏退出后自动退出工具箱
                 if (_autoExit && _gameSeen) { Close(); return; }
@@ -859,27 +949,209 @@ namespace PetitPlanetTool
             // 不重置 _gamepadInjected：DLL 常驻游戏进程，供触屏模式共用
         }
 
+        // 日志窗口单独开一个，默认不打开
         private void OpenLog()
         {
-            var logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "PetitPlanetTool_gamepad.log");
-            if (System.IO.File.Exists(logPath))
+            if (_logForm != null && !_logForm.IsDisposed)
             {
+                if (_logForm.WindowState == FormWindowState.Minimized)
+                    _logForm.WindowState = FormWindowState.Normal;
+                _logForm.Show();
+                _logForm.BringToFront();
+                _logForm.Activate();
+                return;
+            }
+
+            var form = new LogForm
+            {
+                Text = "运行日志",
+                FormBorderStyle = FormBorderStyle.None,
+                StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(680, 480),
+                MinimumSize = new Size(320, 220),
+                BackColor = Bg,
+                Font = new Font("Microsoft YaHei UI", 9F),
+                ShowInTaskbar = false
+            };
+
+            var bar = new Panel { Dock = DockStyle.Top, Height = 44, BackColor = Color.FromArgb(0x24, 0x25, 0x31) };
+            bar.MouseDown += TitleBar_MouseDown;
+            var title = new Label
+            {
+                Text = "运行日志",
+                ForeColor = TextMain,
+                Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold),
+                AutoSize = true,
+                Location = new Point(16, 12)
+            };
+            title.MouseDown += TitleBar_MouseDown;
+            bar.Controls.Add(title);
+
+            var closeBtn = MakeTitleButton("✕", Red, (s, e) => form.Close());
+            closeBtn.Location = new Point(form.ClientSize.Width - 44, 0);
+            closeBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            bar.Controls.Add(closeBtn);
+
+            var tip = new Label
+            {
+                Text = "实时读取 %TEMP%\\PetitPlanetTool_gamepad.log，只显示工具箱启动之后的内容",
+                ForeColor = TextSub,
+                AutoSize = false,
+                Dock = DockStyle.Top,
+                Height = 28,
+                Padding = new Padding(16, 8, 16, 0)
+            };
+
+            var box = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                BorderStyle = BorderStyle.None,
+                BackColor = Color.FromArgb(0x1A, 0x1B, 0x24),
+                ForeColor = TextMain,
+                Font = new Font("Consolas", 8.5F),
+                WordWrap = false,
+                ScrollBars = RichTextBoxScrollBars.Both,
+                DetectUrls = false,
+                HideSelection = false
+            };
+
+            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 48, Padding = new Padding(16, 8, 16, 8) };
+            var btns = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Right,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BackColor = Bg
+            };
+
+            var openDirBtn = MakeButton("打开日志位置", (s, e) =>
+            {
+                string dir = System.IO.Path.GetDirectoryName(LogPath)!;
+                string arg = System.IO.File.Exists(LogPath) ? $"/select,\"{LogPath}\"" : $"\"{dir}\"";
                 try
                 {
-                    var psi = new ProcessStartInfo
-                    {
-                        FileName = "notepad.exe",
-                        Arguments = "\"" + logPath + "\"",
-                        UseShellExecute = true
-                    };
-                    Process.Start(psi);
+                    Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = arg, UseShellExecute = true });
                 }
                 catch { }
-            }
-            else
+            }, 112);
+
+            Button pauseBtn = null!;
+            pauseBtn = MakeButton("暂停滚动", (s, e) =>
             {
-                MessageBox.Show("日志还没生成：先运行游戏并开启手柄模式，注入成功后才会写入日志。", "星布谷地工具箱", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                _logPaused = !_logPaused;
+                pauseBtn.Text = _logPaused ? "继续滚动" : "暂停滚动";
+                pauseBtn.ForeColor = _logPaused ? TextSub : Accent;
+                if (!_logPaused) ScrollLogToEnd();
+            }, 88);
+            pauseBtn.ForeColor = Accent;
+
+            var clearBtn = MakeButton("清空", (s, e) =>
+            {
+                box.Clear();
+                ScrollLogToEnd();
+            }, 64);
+
+            var closeLogBtn = MakeButton("关闭", (s, e) => form.Close(), 64);
+
+            btns.Controls.Add(openDirBtn);
+            btns.Controls.Add(pauseBtn);
+            btns.Controls.Add(clearBtn);
+            btns.Controls.Add(closeLogBtn);
+            bottom.Controls.Add(btns);
+
+            var host = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16, 0, 16, 0), BackColor = Bg };
+            host.Controls.Add(box);
+
+            form.Controls.Add(host);
+            form.Controls.Add(bottom);
+            form.Controls.Add(tip);
+            form.Controls.Add(bar);
+
+            // 重新打开时把之前累积的日志补上：offset 一直停在本次启动的位置
+            _logForm = form;
+            _logBox = box;
+            _logPauseBtn = pauseBtn;
+            _logPaused = false;
+            _logDecoder.Reset();
+            box.Clear();
+
+            form.FormClosed += (s, e) =>
+            {
+                _logForm = null;
+                _logBox = null;
+                _logPauseBtn = null;
+            };
+
+            form.Show(this);
+            PumpLog();
+        }
+
+        // 增量读取 DLL 写入的日志文件，追加到界面
+        private void PumpLog()
+        {
+            try
+            {
+                if (!System.IO.File.Exists(LogPath))
+                {
+                    if (_logOffset != 0) { _logOffset = 0; _logDecoder.Reset(); _logBox?.Clear(); }
+                    _logInit = false;   // 文件还没生成，等出现时再从末尾起读
+                    return;
+                }
+
+                using var fs = new System.IO.FileStream(LogPath, System.IO.FileMode.Open,
+                    System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete);
+                long len = fs.Length;
+
+                // 首次读取直接跳到文件末尾，只显示本次启动之后写入的内容
+                if (!_logInit)
+                {
+                    _logInit = true;
+                    _logOffset = len;
+                    _logDecoder.Reset();
+                    return;
+                }
+
+                // 日志窗口没开就不读，offset 停在原处，下次打开时一次性补齐
+                if (_logBox == null) return;
+
+                // 文件被截断或替换：从头重来
+                if (len < _logOffset) { _logOffset = 0; _logDecoder.Reset(); _logBox.Clear(); }
+                if (len == _logOffset) return;
+
+                fs.Position = _logOffset;
+                var buf = new byte[len - _logOffset];
+                int read = fs.Read(buf, 0, buf.Length);
+                _logOffset += read;
+
+                var chars = new char[_logDecoder.GetCharCount(buf, 0, read)];
+                int n = _logDecoder.GetChars(buf, 0, read, chars, 0);
+                AppendLogText(new string(chars, 0, n));
             }
+            catch { }
+        }
+
+        private void AppendLogText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+
+            _logBox.AppendText(text);
+
+            // 只保留最近 400 行；留 200 行余量再裁剪，避免每帧重设整块文本
+            var lines = _logBox.Lines;
+            if (lines.Length > 600)
+                _logBox.Lines = lines[(lines.Length - 400)..];
+
+            if (!_logPaused) ScrollLogToEnd();
+        }
+
+        private void ScrollLogToEnd()
+        {
+            _logBox.SelectionStart = _logBox.TextLength;
+            _logBox.SelectionLength = 0;
+            _logBox.ScrollToCaret();
         }
 
         private void ShowMappingDialog()
@@ -1021,6 +1293,20 @@ namespace PetitPlanetTool
             };
             dlg.Controls.Add(hint);
 
+            // PS5 手柄上屏蔽触发键模拟光标，改由触摸板负责（可选）
+            var dsBox = new CheckBox
+            {
+                Text = "PS5 手柄上屏蔽模拟光标（改用触摸板）",
+                ForeColor = TextMain,
+                BackColor = Bg,
+                Checked = _dsNoCursor,
+                AutoSize = false,
+                Size = new Size(360, 22),
+                Location = new Point(20, 246)
+            };
+            dsBox.CheckedChanged += (s, e) => { _dsNoCursor = dsBox.Checked; SaveDsNoCursor(); };
+            dlg.Controls.Add(dsBox);
+
             // 确定
             var ok = new Button
             {
@@ -1036,6 +1322,47 @@ namespace PetitPlanetTool
             };
             ok.Click += (s, e) => dlg.Close();
             dlg.Controls.Add(ok);
+
+            // 重置本窗口里的全部映射项
+            var reset = new Button
+            {
+                Text = "重置",
+                FlatStyle = FlatStyle.Flat,
+                FlatAppearance = { BorderSize = 0, MouseOverBackColor = CardHover },
+                BackColor = Card,
+                ForeColor = TextMain,
+                Size = new Size(88, 32),
+                Location = new Point(ok.Left - 96, 290),
+                Font = new Font("Microsoft YaHei UI", 9F),
+                Cursor = Cursors.Hand
+            };
+            reset.Click += (s, e) =>
+            {
+                _cursorButton = 0x20000;
+                _clickButton = 0x0080;
+                _wheelMode = 1;
+                _cursorStick = 0;
+                _dsNoCursor = false;
+                SaveCursorButton();
+                SaveClickButton();
+                SaveWheelMode();
+                SaveCursorStick();
+                SaveDsNoCursor();
+
+                _capturingCursor = false;
+                _capturingClick = false;
+                _pollTimer.Interval = 100;
+                _cursorBtn.Text = ButtonName(_cursorButton) + "（点此修改）";
+                _cursorBtn.ForeColor = Accent;
+                _clickBtn.Text = ButtonName(_clickButton) + "（点此修改）";
+                _clickBtn.ForeColor = Accent;
+                rightStickBtn.ForeColor = Accent;
+                leftStickBtn.ForeColor = TextSub;
+                dpadBtn.ForeColor = TextSub;
+                stickBtn.ForeColor = Accent;
+                dsBox.Checked = false;
+            };
+            dlg.Controls.Add(reset);
 
             dlg.ShowDialog(this);
         }
@@ -1080,7 +1407,7 @@ namespace PetitPlanetTool
 
             var ver = new Label
             {
-                Text = "版本 " + Application.ProductVersion,
+                Text = "版本 " + AppVersion,
                 ForeColor = Accent,
                 Font = new Font("Microsoft YaHei UI", 10F),
                 AutoSize = true,
@@ -1140,6 +1467,10 @@ namespace PetitPlanetTool
                     BrowseGamePath();
                 return;
             }
+
+
+            // 启动游戏前清掉临时目录里积压的旧 DLL（当前这份留着，等会儿注入用）
+            GamepadService.CleanupOldDlls(_gamepad.DllPath);
 
             try
             {
@@ -1232,9 +1563,13 @@ namespace PetitPlanetTool
                 if (key?.GetValue("WheelMode") is int w) _wheelMode = w;
                 else { _wheelMode = 1; SaveWheelMode(); }  // 默认左摇杆
                 if (key?.GetValue("CursorStick") is int s) _cursorStick = s;
+                if (key?.GetValue("DsNoCursor") is int dnc) _dsNoCursor = dnc != 0;
                 if (key?.GetValue("CursorBlockView") is int bv) _cursorBlockView = bv != 0;
                 if (key?.GetValue("TouchSensitivity") is int sens) _touchSensitivity = sens;
                 if (key?.GetValue("TouchDeadzone") is int dz) _touchDeadzone = dz;
+                // 每次启动都回到普通模式：增强模式会挡住游戏读手柄，不该被上次会话的勾选带进来
+                _dsEnhanced = false;
+                SaveDsEnhanced();
                 if (key?.GetValue("FpsEnabled") is int fe) _fpsEnabled = fe != 0;
                 if (key?.GetValue("TargetFps") is int tf && tf >= 30 && tf <= 360) _targetFps = tf;
                 if (key?.GetValue("GamepadMode") is int gm) _gamepadEnabled = gm != 0;
@@ -1243,6 +1578,7 @@ namespace PetitPlanetTool
                 if (key?.GetValue("BackgroundFps") is int bf && bf >= 10 && bf <= 240) _bgFps = bf;
                 if (key?.GetValue("AutoExitWithGame") is int ae) _autoExit = ae != 0;
                 if (key?.GetValue("AutoStartGame") is int ast) _autoStart = ast != 0;
+                if (key?.GetValue("InputDebug") is int idbg) _inputDebug = idbg != 0;
             }
             catch { }
             // 启动时清除 Shutdown 标志（避免上次关闭残留导致 DLL 一注入就卸载）
@@ -1326,6 +1662,26 @@ namespace PetitPlanetTool
             catch { }
         }
 
+        private void SaveInputDebug()
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                key?.SetValue("InputDebug", _inputDebug ? 1 : 0);
+            }
+            catch { }
+        }
+
+        private void SaveDsEnhanced()
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                key?.SetValue("DsEnhanced", _dsEnhanced ? 1 : 0);
+            }
+            catch { }
+        }
+
         // 恢复当前画面所有设置为默认值
         private void RestoreDefaults()
         {
@@ -1358,11 +1714,14 @@ namespace PetitPlanetTool
                 _autoStartBox.Checked = false;
                 _autoExit = false;
                 _autoExitBox.Checked = false;
+                _inputDebug = false;
+                _inputDebugBox.Checked = false;
 
                 _cursorButton = 0x20000;
                 _clickButton = 0x0080;
                 _wheelMode = 1;
                 _cursorStick = 0;
+                _dsNoCursor = false;
             }
             finally { _restoringConfig = false; }
 
@@ -1374,10 +1733,13 @@ namespace PetitPlanetTool
             SaveTouchDeadzone();
             SaveAutoStart();
             SaveAutoExit();
+            SaveInputDebug();
+            SaveDsEnhanced();
             SaveCursorButton();
             SaveClickButton();
             SaveWheelMode();
             SaveCursorStick();
+            SaveDsNoCursor();
         }
 
         private void SaveCursorButton()
@@ -1416,6 +1778,16 @@ namespace PetitPlanetTool
             {
                 using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
                 key?.SetValue("CursorStick", _cursorStick);
+            }
+            catch { }
+        }
+
+        private void SaveDsNoCursor()
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                key?.SetValue("DsNoCursor", _dsNoCursor ? 1 : 0);
             }
             catch { }
         }
@@ -1498,7 +1870,7 @@ namespace PetitPlanetTool
 
         // ---------- UI 工具 ----------
 
-        // 卡片：FlowLayoutPanel 纵向流式，高度随内容自适应，宽度固定，圆角边框
+        // 卡片：FlowLayoutPanel 纵向流式，高度随内容自适应，宽度跟随窗口，圆角边框
         private FlowLayoutPanel MakeCard(int w)
         {
             var card = new FlowLayoutPanel
@@ -1511,7 +1883,7 @@ namespace PetitPlanetTool
                 Padding = new Padding(14, 12, 14, 12),
                 Width = w,
                 MinimumSize = new Size(w, 0),
-                MaximumSize = new Size(w, 0),
+                MaximumSize = new Size(w, 0)
             };
             card.Paint += (s, e) =>
             {
@@ -1604,17 +1976,27 @@ namespace PetitPlanetTool
             return b;
         }
 
+        private Button MakeButton(string text, EventHandler onClick, int width)
+        {
+            var b = MakeButton(text, Card);
+            b.AutoSize = false;
+            b.Size = new Size(width, 32);
+            b.ForeColor = TextMain;
+            b.Click += onClick;
+            return b;
+        }
+
         // 判断颜色是否偏亮（决定按钮文字用深色还是白色）
         private static bool IsLightColor(Color c) =>
             (c.R * 299 + c.G * 587 + c.B * 114) / 1000 > 150;
 
         private void TitleBar_MouseDown(object? sender, MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left)
-            {
-                Native.ReleaseCapture();
-                Native.SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero);
-            }
+            if (e.Button != MouseButtons.Left) return;
+            // 用鼠标所在那个窗体自己的句柄，否则日志窗口拖动会拖着主窗口跑
+            var target = (sender as Control)?.FindForm() ?? this;
+            Native.ReleaseCapture();
+            Native.SendMessage(target.Handle, 0xA1, new IntPtr(2), IntPtr.Zero);
         }
 
         protected override void Dispose(bool disposing)
@@ -1713,6 +2095,102 @@ namespace PetitPlanetTool
             int gg = (int)(a.G + (b.G - a.G) * t);
             int bl = (int)(a.B + (b.B - a.B) * t);
             return Color.FromArgb(r, gg, bl);
+        }
+    }
+
+    // 无边框窗口没有系统缩放边框，留一圈自己的边距，用鼠标拖边缘改大小
+    internal sealed class LogForm : Form
+    {
+        private const int Grip = 6;
+
+        private int _dir;
+        private Point _dragStartCursor;
+        private Rectangle _dragStartBounds;
+
+        public LogForm()
+        {
+            Padding = new Padding(Grip);
+            SetStyle(ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            using var pen = new Pen(Color.FromArgb(0x3A, 0x3D, 0x4E));
+            e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        }
+
+        // 1=左 2=右 4=上 8=下
+        private int DirAt(Point p)
+        {
+            int dir = 0;
+            if (p.X <= Grip) dir |= 1;
+            else if (p.X >= ClientSize.Width - Grip) dir |= 2;
+            if (p.Y <= Grip) dir |= 4;
+            else if (p.Y >= ClientSize.Height - Grip) dir |= 8;
+            return dir;
+        }
+
+        private static Cursor CursorFor(int dir) => dir switch
+        {
+            1 or 2 => Cursors.SizeWE,
+            4 or 8 => Cursors.SizeNS,
+            5 or 10 => Cursors.SizeNWSE,
+            6 or 9 => Cursors.SizeNESW,
+            _ => Cursors.Default
+        };
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+
+            if (_dir == 0)
+            {
+                Cursor = CursorFor(DirAt(e.Location));
+                return;
+            }
+
+            var dx = Cursor.Position.X - _dragStartCursor.X;
+            var dy = Cursor.Position.Y - _dragStartCursor.Y;
+            var r = _dragStartBounds;
+
+            if ((_dir & 1) != 0) { r.X = _dragStartBounds.Left + dx; r.Width = _dragStartBounds.Right - r.X; }
+            if ((_dir & 2) != 0) r.Width = _dragStartBounds.Width + dx;
+            if ((_dir & 4) != 0) { r.Y = _dragStartBounds.Top + dy; r.Height = _dragStartBounds.Bottom - r.Y; }
+            if ((_dir & 8) != 0) r.Height = _dragStartBounds.Height + dy;
+
+            if (r.Width < MinimumSize.Width)
+            {
+                if ((_dir & 1) != 0) r.X = _dragStartBounds.Right - MinimumSize.Width;
+                r.Width = MinimumSize.Width;
+            }
+            if (r.Height < MinimumSize.Height)
+            {
+                if ((_dir & 4) != 0) r.Y = _dragStartBounds.Bottom - MinimumSize.Height;
+                r.Height = MinimumSize.Height;
+            }
+
+            Bounds = r;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            _dir = DirAt(e.Location);
+            if (_dir == 0) return;
+            _dragStartCursor = Cursor.Position;
+            _dragStartBounds = Bounds;
+            Capture = true;
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_dir == 0) return;
+            _dir = 0;
+            Capture = false;
+            Cursor = CursorFor(DirAt(e.Location));
         }
     }
 }
