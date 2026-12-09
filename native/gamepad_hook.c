@@ -1145,23 +1145,8 @@ static int keymouse_active(void) {
     return 0;
 }
 
-// 切换模式（以游戏里的真实模式为准）
 static void switch_mode(int target) {
     if (!g_m_change) return;
-    // 不能只比本地缓存：切场景/进游戏时游戏会自己把控制模式重置成键鼠，
-    // 缓存在这之后仍是手柄，于是永远不再重报，表现为进游戏后手柄完全没反应
-    if (g_m_getctrl) {
-        int actual = call_static_int(g_m_getctrl);
-        if (actual == MODE_GAMEPAD || actual == MODE_KEYMOUSE) {
-            if (actual != g_current_mode && g_input_debug) {
-                char b[128];
-                _snprintf_s(b, sizeof(b), _TRUNCATE,
-                    "[切换] 游戏实际模式(%d) 与缓存(%d) 不一致，以游戏为准", actual, g_current_mode);
-                log_line(b);
-            }
-            g_current_mode = actual;
-        }
-    }
     if (g_current_mode == target) return;
     // 游戏读回来的值和设置值长期打架时别每帧重发，500ms 一次
     static DWORD last_apply = 0;
