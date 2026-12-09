@@ -19,7 +19,9 @@
 完整说明见文末 [免责声明](#免责声明)。
 
 ---
-
+<p align="center">
+  <img src="main.png" width="660" height="1270" alt="png"/>
+</p>
 ## 功能
 
 | 功能 | 说明 |
