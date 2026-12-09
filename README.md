@@ -19,7 +19,9 @@
 完整说明见文末 [免责声明](#免责声明)。
 
 ---
-
+<p align="center">
+  <img src="main.png" width="330" height="635" alt="png"/>
+</p>
 ## 功能
 
 | 功能 | 说明 |
@@ -69,7 +71,7 @@
 
 ## 限制
 
-- **DualSense 只支持 USB 有线**：蓝牙无线、DS4（PS4 手柄）、DualSense Edge 未适配
+- **DS4手柄**：DS4（PS4 手柄）、DualSense Edge 未适配不一定可用
 - **游戏振动是假的**：`isRumbling` 标志恒 1 但电机速度恒 0，振动核心类被 IL2CPP 剥离，未接管手动振动
 - **IL2CPP API 索引 / 偏移随版本变**：游戏大版本更新后可能需要重新核对
 - **仅国服验证**：国际服未测试
