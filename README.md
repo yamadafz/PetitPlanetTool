@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/yamadafz/PetitPlanetTool/releases/latest">
-    <img src="https://img.shields.io/badge/最新版-v2.5.16-blue" alt="最新版"/>
+    <img src="https://badges.ws/badge/最新版-v2.5.16-ff69b4?animation=aurora&style=for-the-badge" alt="最新版"/>
   </a>
 </p>
 
