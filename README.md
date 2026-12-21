@@ -4,6 +4,12 @@
   <img src="app.ico" width="96" height="96" alt="icon"/>
 </p>
 
+<p align="center">
+  <a href="https://github.com/yamadafz/PetitPlanetTool/releases/latest">
+    <img src="https://img.shields.io/badge/最新版-v2.5.16-blue" alt="最新版"/>
+  </a>
+</p>
+
 **星布谷地（PetitPlanet，PC 版）的 FPS 解锁 + 手柄/触屏模式工具**
 
 解除 60 FPS 上限 · 手柄/键鼠双向自动切换 · 触屏模式 · DualSense 触控板模拟鼠标 · 隐藏 UI
