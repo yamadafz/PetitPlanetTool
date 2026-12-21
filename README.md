@@ -9,10 +9,10 @@
     <img src="https://badges.ws/github/release/yamadafz/PetitPlanetTool?label=%E6%9C%80%E6%96%B0%E7%89%88&style=for-the-badge&animation=aurora&color=ff69b4" alt="最新版"/>
   </a>
   <a href="https://github.com/yamadafz/PetitPlanetTool/releases">
-    <img src="https://badges.ws/github/assets-dl/yamadafz/PetitPlanetTool?label=%E4%B8%8B%E8%BD%BD%E6%95%B0&style=for-the-badge&animation=aurora&color=ff69b4" alt="下载数"/>
+    <img src="https://badges.ws/github/json/yamadafz/PetitPlanetTool/main/.github/badges.json?query=downloads&label=%E4%B8%8B%E8%BD%BD%E6%95%B0&style=for-the-badge&animation=aurora&color=ff69b4&kind=count" alt="下载数"/>
   </a>
   <a href="https://github.com/yamadafz/PetitPlanetTool/stargazers">
-    <img src="https://badges.ws/badge/Star-23-ff69b4?animation=aurora&style=for-the-badge" alt="Star"/>
+    <img src="https://badges.ws/github/json/yamadafz/PetitPlanetTool/main/.github/badges.json?query=stars&label=Star&style=for-the-badge&animation=aurora&color=ff69b4&kind=count" alt="Star"/>
   </a>
 </p>
 
