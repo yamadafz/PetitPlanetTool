@@ -56,5 +56,3 @@ verify_nc/
 # PR2 测试输出
 publish_pr2_full/
 
-# 徽章数据（badges.ws 读取，需入库）
-!.github/badges.json
