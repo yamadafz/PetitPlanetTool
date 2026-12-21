@@ -52,3 +52,6 @@ publish_lite/
 
 # 验证用临时输出
 verify_nc/
+
+# PR2 测试输出
+publish_pr2_full/
