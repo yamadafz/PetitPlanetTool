@@ -8,6 +8,12 @@
   <a href="https://github.com/yamadafz/PetitPlanetTool/releases/latest">
     <img src="https://badges.ws/badge/最新版-v2.5.16-ff69b4?animation=aurora&style=for-the-badge" alt="最新版"/>
   </a>
+  <a href="https://github.com/yamadafz/PetitPlanetTool/releases">
+    <img src="https://img.shields.io/github/downloads/yamadafz/PetitPlanetTool/total?label=下载量&style=for-the-badge&labelColor=6b21a8&color=ff69b4" alt="下载量"/>
+  </a>
+  <a href="https://github.com/yamadafz/PetitPlanetTool/stargazers">
+    <img src="https://img.shields.io/github/stars/yamadafz/PetitPlanetTool?label=星标&style=for-the-badge&labelColor=6b21a8&color=ff69b4" alt="星标"/>
+  </a>
 </p>
 
 **星布谷地（PetitPlanet，PC 版）的 FPS 解锁 + 手柄/触屏模式工具**
