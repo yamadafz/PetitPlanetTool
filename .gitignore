@@ -57,5 +57,3 @@ verify_nc/
 publish_pr2_full/
 
 
-# 徽章日期数据（badges.ws json 端点读取）
-!.github/badges.json

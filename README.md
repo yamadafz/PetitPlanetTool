@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/yamadafz/PetitPlanetTool/releases/latest"><img src="https://badges.ws/github/release/yamadafz/PetitPlanetTool?label=%E6%9C%80%E6%96%B0%E7%89%88&style=for-the-badge&animation=aurora&color=ff69b4" alt="最新版"/></a>
-  <a href="https://github.com/yamadafz/PetitPlanetTool/commits"><img src="https://badges.ws/github/json/yamadafz/PetitPlanetTool/main/.github/badges.json?query=updated&label=%E6%9B%B4%E6%96%B0%E6%97%B6%E9%97%B4&style=for-the-badge&animation=aurora&color=ff69b4" alt="更新时间"/></a>
+  <a href="https://github.com/yamadafz/PetitPlanetTool/commits"><img src="https://badges.ws/github/last-commit/yamadafz/PetitPlanetTool?label=%E6%9B%B4%E6%96%B0%E6%97%B6%E9%97%B4&style=for-the-badge&animation=aurora" alt="更新时间"/></a>
   <a href="https://github.com/yamadafz/PetitPlanetTool/stargazers"><img src="https://badges.ws/github/stars/yamadafz/PetitPlanetTool?label=Stars&style=for-the-badge&animation=aurora" alt="Stars"/></a>
 </p>
 
